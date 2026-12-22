@@ -14,6 +14,11 @@
  * v16 honesto: sem vídeos/pessoas demo. Feed, busca e perfil só mostram
  * vídeos reais enviados (mediaUrl) de contas reais registradas; presença
  * vem de heartbeat/autenticação recente. LIVE só lista lives reais.
+ *
+ * v17 chat+LIVE premium (retrocompatível): digitando…, reações, lido
+ * (readAt), responder (replyTo), mensagem de voz/vídeo com upload de
+ * áudio; LIVE com espectadores únicos/pico, ranking de presentes,
+ * reações, mensagem fixada, modo lento e título (controles do dono).
  */
 const http = require('http');
 const fs = require('fs');
@@ -29,17 +34,26 @@ const MAX_UPLOAD = 50 * 1024 * 1024;
 const UPLOAD_DIR = process.env.REVO_UPLOAD_DIR || path.join(path.dirname(DB_FILE), 'data', 'uploads');
 const UPLOAD_TYPES = { 'video/mp4': '.mp4', 'video/webm': '.webm',
   'video/quicktime': '.mov', 'video/x-m4v': '.m4v' };
+const MAX_AUDIO_UPLOAD = 10 * 1024 * 1024;
+const AUDIO_UPLOAD_TYPES = { 'audio/mp4': '.m4a', 'audio/x-m4a': '.m4a', 'audio/m4a': '.m4a',
+  'audio/mpeg': '.mp3', 'audio/mp3': '.mp3', 'audio/ogg': '.ogg',
+  'audio/wav': '.wav', 'audio/x-wav': '.wav', 'audio/wave': '.wav', 'audio/webm': '.webm' };
 const MEDIA_TYPES = { '.mp4': 'video/mp4', '.webm': 'video/webm',
-  '.mov': 'video/quicktime', '.m4v': 'video/x-m4v' };
+  '.mov': 'video/quicktime', '.m4v': 'video/x-m4v',
+  '.m4a': 'audio/mp4', '.mp3': 'audio/mpeg', '.ogg': 'audio/ogg', '.wav': 'audio/wav' };
+const REACTION_EMOJIS = ['❤️', '😂', '🔥', '👏', '😮'];
 const GOOGLE_CLIENT_ID = process.env.GOOGLE_CLIENT_ID || '';
 const FACEBOOK_APP_ID = process.env.FACEBOOK_APP_ID || '';
 const FACEBOOK_APP_SECRET = process.env.FACEBOOK_APP_SECRET || '';
 // v12: conta fundadora oficial do Kaua. O username é reservado: ninguém
-// registra @kaua_022_; o dono reivindica com REVO_FOUNDER_CLAIM_CODE
-// (variável secreta no Render) ou com o e-mail REVO_FOUNDER_EMAIL.
+// registra @kaua_022_. A reivindicação por senha exige SEMPRE o código
+// secreto REVO_FOUNDER_CLAIM_CODE (só variável de ambiente no Render,
+// nunca no código). O e-mail do fundador tem padrão conhecido e serve
+// só pra reconhecer o dono num login OAuth verificado (Google/Facebook
+// conferem a posse do e-mail) — saber o e-mail sozinho NÃO reivindica.
 const FOUNDER_USERNAME = 'kaua_022_';
 const FOUNDER_CLAIM_CODE = process.env.REVO_FOUNDER_CLAIM_CODE || '';
-const FOUNDER_EMAIL = (process.env.REVO_FOUNDER_EMAIL || '').trim().toLowerCase();
+const FOUNDER_EMAIL = (process.env.REVO_FOUNDER_EMAIL || 'kfelipee581@gmail.com').trim().toLowerCase();
 const RESERVED_USERNAMES = new Set([FOUNDER_USERNAME, 'revo', 'revo.oficial', 'admin', 'suporte', 'official']);
 const STARTED_AT = Date.now();
 
@@ -67,7 +81,14 @@ catch (e) { db = seed(); save(); }
 db.users = db.users || {}; db.tokens = db.tokens || {}; db.videos = db.videos || [];
 db.follows = db.follows || {}; db.messages = db.messages || []; db.lives = db.lives || {};
 db.notifications = db.notifications || [];
-for (const m of db.messages) { m.readBy = m.readBy || [m.from]; m.videoId = m.videoId || ''; }
+for (const m of db.messages) { // migração v17: campos do chat premium
+  m.readBy = m.readBy || [m.from]; m.videoId = m.videoId || '';
+  m.kind = m.kind || (m.videoId ? 'video' : 'text');
+  m.mediaUrl = m.mediaUrl || ''; m.duration = m.duration || 0;
+  m.replyTo = m.replyTo || ''; m.readAt = m.readAt || null;
+  if (!Array.isArray(m.reactions)) m.reactions = [];
+  for (const r of m.reactions) r.users = (r.users || []).map((u) => u.startsWith('@') ? u : '@' + u);
+}
 for (const v of db.videos) { v.likes = v.likes || []; v.comments = v.comments || []; v.reposts = v.reposts || []; }
 // migração v16: expurga vídeos demo e o antigo founder-welcome de bancos
 // existentes (Render). Vídeos reais de contas reais ficam intactos.
@@ -169,6 +190,62 @@ function unreadCounts(username) {
     messages: db.messages.filter((m) => m.to === username && !(m.readBy || []).includes(username)).length,
   };
 }
+// v17: "digitando…" é efêmero (memória, expira em 4s) — não vai pro banco.
+const typingState = new Map(); // "de->para" -> timestamp
+function isTyping(from, to) {
+  const t = typingState.get(from + '->' + to);
+  return !!(t && now() - t < 4000);
+}
+function publicMessage(m, me) {
+  const v = m.videoId ? realVideos().find((x) => x.id === m.videoId) : null;
+  return { id: m.id, from: '@' + m.from, to: '@' + m.to, text: m.text,
+    videoId: m.videoId || '', kind: m.kind || (m.videoId ? 'video' : 'text'),
+    mediaUrl: m.mediaUrl || '', duration: m.duration || 0, replyTo: m.replyTo || '',
+    reactions: (m.reactions || []).map((r) => ({ emoji: r.emoji, users: [...(r.users || [])] })),
+    readBy: [...(m.readBy || [])], readAt: m.readAt || null, createdAt: m.createdAt,
+    video: v ? publicVideo(v, me) : null };
+}
+// v17 LIVE: estado premium com migração preguiçosa de lives antigas.
+function ensureLive(l) {
+  l.chat = l.chat || []; l.hearts = l.hearts || 0;
+  l.viewers = l.viewers || {}; // username -> lastSeen (espectador único)
+  l.peakViewers = l.peakViewers || 0;
+  if (l.giftsTotal === undefined) l.giftsTotal = l.hearts; // legado: hearts era só presente
+  l.giftTotals = l.giftTotals || {}; // username -> total de presentes
+  l.reactions = l.reactions || {};   // emoji -> contagem
+  if (l.pinnedMessage === undefined) l.pinnedMessage = null;
+  l.slowModeSec = l.slowModeSec || 0;
+  l.lastChatAt = l.lastChatAt || {}; // username -> ts (modo lento)
+  return l;
+}
+function liveViewerCount(l) {
+  const t = now();
+  for (const u of Object.keys(l.viewers)) if (t - l.viewers[u] >= 20000) delete l.viewers[u];
+  return Object.keys(l.viewers).length;
+}
+function touchViewer(l, username) {
+  l.viewers[username] = now();
+  const n = liveViewerCount(l);
+  if (n > l.peakViewers) l.peakViewers = n;
+  return n;
+}
+function giftLeaderboard(l) {
+  return Object.entries(l.giftTotals || {})
+    .sort((a, b) => b[1] - a[1]).slice(0, 5)
+    .map(([u, total]) => ({ username: '@' + u, name: (db.users[u] && db.users[u].name) || u,
+      total, value: total, founder: u === FOUNDER_USERNAME, verified: u === FOUNDER_USERNAME }));
+}
+function liveState(l, withChat) {
+  ensureLive(l);
+  const st = { id: l.id, username: '@' + l.username, title: l.title, hearts: l.hearts,
+    viewers: liveViewerCount(l), peakViewers: l.peakViewers, giftsTotal: l.giftsTotal,
+    giftLeaderboard: giftLeaderboard(l), pinnedMessage: l.pinnedMessage,
+    pinnedMessageId: l.pinnedMessage ? l.pinnedMessage.id : null,
+    slowModeSec: l.slowModeSec, reactions: { ...l.reactions }, startedAt: l.startedAt,
+    founder: l.username === FOUNDER_USERNAME, verified: l.username === FOUNDER_USERNAME };
+  if (withChat) st.chat = l.chat.slice(-100);
+  return st;
+}
 function authUser(req) {
   const h = req.headers.authorization || '';
   if (!h.startsWith('Bearer ')) return null;
@@ -256,32 +333,41 @@ function readBody(req) {
 
 
 // ---------- upload de vídeo real + mídia com Range ----------
-function handleUpload(req, res) {
+function handleUpload(req, res, kind) {
+  const isAudio = kind === 'audio';
+  const types = isAudio ? AUDIO_UPLOAD_TYPES : UPLOAD_TYPES;
+  const max = isAudio ? MAX_AUDIO_UPLOAD : MAX_UPLOAD;
+  const label = isAudio ? 'áudio' : 'vídeo';
   const me = authUser(req);
-  if (!me) { req.resume(); return send(res, 401, { error: 'precisa entrar na conta pra enviar vídeo' }); }
+  if (!me) { req.resume(); return send(res, 401, { error: 'precisa entrar na conta pra enviar ' + label }); }
   const contentType = String(req.headers['content-type'] || '').split(';')[0].trim().toLowerCase();
-  const ext = UPLOAD_TYPES[contentType];
-  if (!ext) { req.resume(); return send(res, 415, { error: 'tipo de vídeo não aceito (use MP4, WebM, MOV ou M4V)' }); }
+  const ext = types[contentType];
+  if (!ext) { req.resume(); return send(res, 415, { error: isAudio
+    ? 'tipo de áudio não aceito (use M4A, MP3, OGG, WAV ou WebM)'
+    : 'tipo de vídeo não aceito (use MP4, WebM, MOV ou M4V)' }); }
   const declared = parseInt(req.headers['content-length'] || '0', 10);
-  if (declared > MAX_UPLOAD) { req.resume(); return send(res, 413, { error: 'vídeo grande demais (máximo 50 MB)' }); }
+  if (declared > max) { req.resume(); return send(res, 413,
+    { error: label + ' grande demais (máximo ' + Math.round(max / 1048576) + ' MB)' }); }
   const uploadId = 'up' + crypto.randomBytes(12).toString('hex');
   const file = uploadId + ext;
   let size = 0, failed = false;
   try { fs.mkdirSync(UPLOAD_DIR, { recursive: true }); }
-  catch (e) { req.resume(); return send(res, 500, { error: 'não consegui preparar o armazenamento de vídeos' }); }
+  catch (e) { req.resume(); return send(res, 500, { error: 'não consegui preparar o armazenamento de mídia' }); }
   const out = fs.createWriteStream(path.join(UPLOAD_DIR, file));
   const fail = (code, msg) => { if (failed) return; failed = true;
     try { out.destroy(); } catch (_) {}
     fs.unlink(path.join(UPLOAD_DIR, file), () => {});
     if (!res.headersSent) send(res, code, { error: msg }); };
   req.on('data', (ch) => { size += ch.length;
-    if (size > MAX_UPLOAD) { req.unpipe(out); req.resume(); fail(413, 'vídeo grande demais (máximo 50 MB)'); } });
+    if (size > max) { req.unpipe(out); req.resume(); fail(413,
+      label + ' grande demais (máximo ' + Math.round(max / 1048576) + ' MB)'); } });
   req.on('error', () => fail(400, 'upload interrompido'));
-  out.on('error', () => fail(500, 'não consegui salvar o vídeo'));
+  out.on('error', () => fail(500, 'não consegui salvar o ' + label));
   out.on('finish', () => { if (failed) return;
-    if (!size) return fail(400, 'arquivo de vídeo vazio');
+    if (!size) return fail(400, 'arquivo de ' + label + ' vazio');
     me.lastSeen = now(); save();
-    send(res, 201, { id: uploadId, mediaUrl: '/media/' + file, size, contentType }); });
+    send(res, 201, { id: uploadId, mediaUrl: '/media/' + file, size, contentType,
+      kind: isAudio ? 'audio' : 'video' }); });
   req.pipe(out);
 }
 function handleMedia(req, res, file) {
@@ -328,13 +414,14 @@ async function route(req, res) {
   if (method === 'OPTIONS') return send(res, 204, {});
   if (seg[0] === 'media' && seg[1] && seg.length === 2 && (method === 'GET' || method === 'HEAD'))
     return handleMedia(req, res, seg[1]);
-  if (p === '/api/uploads/video' && method === 'POST') return handleUpload(req, res);
+  if (p === '/api/uploads/video' && method === 'POST') return handleUpload(req, res, 'video');
+  if (p === '/api/uploads/audio' && method === 'POST') return handleUpload(req, res, 'audio');
   if (rateLimited(req.socket.remoteAddress || '?')) return send(res, 429, { error: 'muitas requisições, espera um pouco' });
 
   if (p === '/' || p === '/api/health')
-    return send(res, 200, { ok: true, app: 'REVO', version: '16.0.0', videos: realVideos().length,
+    return send(res, 200, { ok: true, app: 'REVO', version: '17.0.0', videos: realVideos().length,
       users: Object.values(db.users).filter(isRealAccount).length, uptimeMs: now() - STARTED_AT, time: now(),
-      features: { realVideoUpload: true, presence: true, realPeopleOnly: true },
+      features: { chatV2: true, liveV2: true, realVideoUpload: true, presence: true, realPeopleOnly: true },
       founder: { username: '@' + FOUNDER_USERNAME, claimed: !!(db.users[FOUNDER_USERNAME] || {}).claimed },
       auth: { email: true, google: !!GOOGLE_CLIENT_ID, facebook: !!(FACEBOOK_APP_ID && FACEBOOK_APP_SECRET) } });
 
@@ -377,6 +464,8 @@ async function route(req, res) {
       return send(res, 403, { error: '@' + username + ' é reservado (conta oficial do fundador) — escolhe outro usuário' });
     if (db.users[username]) return send(res, 409, { error: 'esse usuário já existe' });
     if (email && userByEmail(email)) return send(res, 409, { error: 'esse e-mail já tem conta — entra com ele' });
+    if (email && FOUNDER_EMAIL && email === FOUNDER_EMAIL)
+      return send(res, 403, { error: 'esse e-mail é do fundador — reivindica a conta oficial com o código secreto' });
     const salt = crypto.randomBytes(16).toString('hex');
     db.users[username] = { username, email, providers: {}, name: String(body.name || username).slice(0, 60),
       bio: '', salt, passHash: hashPass(pass, salt), createdAt: now(), lastSeen: now() };
@@ -387,9 +476,10 @@ async function route(req, res) {
     return send(res, 201, { token, user: publicUser(db.users[username]) });
   }
   if (p === '/api/auth/claim-founder' && method === 'POST') {
-    // Só o Kaua: exige o código secreto do Render (REVO_FOUNDER_CLAIM_CODE)
-    // ou o e-mail configurado em REVO_FOUNDER_EMAIL. Sem isso, ninguém pega
-    // a conta fundadora — nem registrando o username (reservado acima).
+    // Só o Kaua: exige SEMPRE o código secreto do Render
+    // (REVO_FOUNDER_CLAIM_CODE, só env). O e-mail do fundador é conhecido,
+    // então e-mail sozinho nunca reivindica — nem registrando o username
+    // (reservado acima) nem o e-mail (reservado no register).
     const f = db.users[FOUNDER_USERNAME];
     if (f.claimed) return send(res, 409, { error: 'a conta fundadora já foi reivindicada — entra com tua senha' });
     const code = String(body.claimCode || '');
@@ -397,8 +487,7 @@ async function route(req, res) {
     const pass = String(body.password || '');
     const codeOk = FOUNDER_CLAIM_CODE && code.length > 0 &&
       crypto.timingSafeEqual(Buffer.from(sha(code)), Buffer.from(sha(FOUNDER_CLAIM_CODE)));
-    const emailOk = FOUNDER_EMAIL && email === FOUNDER_EMAIL;
-    if (!codeOk && !emailOk)
+    if (!codeOk)
       return send(res, 403, { error: 'código de fundador inválido (confere REVO_FOUNDER_CLAIM_CODE no Render)' });
     if (email && !validEmail(email)) return send(res, 400, { error: 'e-mail inválido' });
     if (email && userByEmail(email) && userByEmail(email).username !== FOUNDER_USERNAME)
@@ -406,7 +495,7 @@ async function route(req, res) {
     if (pass.length < 6) return send(res, 400, { error: 'senha precisa de 6+ caracteres' });
     f.salt = crypto.randomBytes(16).toString('hex');
     f.passHash = hashPass(pass, f.salt);
-    if (email) f.email = email;
+    f.email = email || FOUNDER_EMAIL || f.email;
     if (body.name) f.name = String(body.name).slice(0, 60);
     f.claimed = true; f.lastSeen = now();
     const token = issueToken(FOUNDER_USERNAME); save();
@@ -432,10 +521,11 @@ async function route(req, res) {
     catch (e) { return send(res, 502, { error: 'não consegui falar com o ' + provider }); }
     if (info.error) return send(res, 501, { error: info.error });
     let u = Object.values(db.users).find((x) => x.providers && x.providers[provider] === info.providerId);
-    if (!u && info.email) u = userByEmail(info.email);
     if (!u && FOUNDER_EMAIL && info.email === FOUNDER_EMAIL) {
-      u = db.users[FOUNDER_USERNAME]; u.claimed = true; // e-mail do fundador reivindica
+      // provedor verificou a posse do e-mail do fundador: é o dono
+      u = db.users[FOUNDER_USERNAME]; u.claimed = true;
     }
+    if (!u && info.email) u = userByEmail(info.email);
     if (!u) {
       const username = uniqueUsername((info.email || info.name || provider).split('@')[0]);
       u = { username, email: info.email || '', providers: {}, name: String(info.name || username).slice(0, 60),
@@ -637,23 +727,76 @@ async function route(req, res) {
       .map(([username, last]) => ({ username: '@' + username,
         name: (db.users[username] && db.users[username].name) || username,
         founder: username === FOUNDER_USERNAME, verified: username === FOUNDER_USERNAME,
+        typing: isTyping(username, me.username),
         unread: db.messages.filter((m) => m.from === username && m.to === me.username &&
-          !(m.readBy || []).includes(me.username)).length, last })),
+          !(m.readBy || []).includes(me.username)).length,
+        last })),
       unread: unreadCounts(me.username) });
+  }
+  if (p === '/api/typing' && method === 'POST') {
+    if (needAuth()) return;
+    const to = cleanUser(body.to || body.username);
+    if (!isRealAccount(db.users[to])) return send(res, 404, { error: 'usuário não encontrado' });
+    const typing = body.typing !== false;
+    if (typing) typingState.set(me.username + '->' + to, now());
+    else typingState.delete(me.username + '->' + to);
+    return send(res, 200, { ok: true, to: '@' + to, typing, expiresInMs: typing ? 4000 : 0 });
   }
   if (seg[0] === 'api' && seg[1] === 'messages' && seg[2]) {
     if (needAuth()) return;
+    // v17: /api/messages/:id/react e /:id/read (id da mensagem) têm
+    // prioridade; /:username/read continua sendo o "ler conversa" antigo.
+    const byId = db.messages.find((m) => m.id === seg[2]);
+    if (seg[3] === 'react' && method === 'POST') {
+      if (!byId) return send(res, 404, { error: 'mensagem não encontrada' });
+      if (byId.from !== me.username && byId.to !== me.username)
+        return send(res, 403, { error: 'você não faz parte dessa conversa' });
+      let emoji = String(body.emoji || '').trim();
+      if (emoji === '❤') emoji = '❤️';
+      if (!REACTION_EMOJIS.includes(emoji))
+        return send(res, 400, { error: 'reação não aceita (use ❤️ 😂 🔥 👏 😮)' });
+      byId.reactions = byId.reactions || [];
+      const mine = '@' + me.username;
+      const cur = byId.reactions.find((r) => r.emoji === emoji);
+      const had = !!(cur && cur.users.includes(mine));
+      for (const r of byId.reactions) r.users = r.users.filter((u) => u !== mine); // 1 reação por pessoa
+      if (!had) {
+        if (cur) cur.users.push(mine);
+        else byId.reactions.push({ emoji, users: [mine] });
+      }
+      byId.reactions = byId.reactions.filter((r) => r.users.length);
+      save();
+      const pub = publicMessage(byId, me.username);
+      return send(res, 200, { ok: true, reacted: !had, emoji, reactions: pub.reactions, message: pub });
+    }
+    if (seg[3] === 'read' && method === 'POST' && byId) {
+      if (byId.from !== me.username && byId.to !== me.username)
+        return send(res, 403, { error: 'você não faz parte dessa conversa' });
+      if (byId.to === me.username && !byId.readAt) {
+        byId.readAt = now();
+        byId.readBy = byId.readBy || [];
+        if (!byId.readBy.includes(me.username)) byId.readBy.push(me.username);
+        save();
+      }
+      return send(res, 200, { ok: true, readAt: byId.readAt || null,
+        message: publicMessage(byId, me.username), unread: unreadCounts(me.username) });
+    }
     const other = cleanUser(seg[2]);
-    if (method === 'GET')
-      return send(res, 200, { messages: db.messages.filter((m) =>
-        (m.from === me.username && m.to === other) || (m.from === other && m.to === me.username)).slice(-200)
-        .map((m) => ({ ...m, from: '@' + m.from, to: '@' + m.to,
-          video: m.videoId ? (() => { const v = realVideos().find((x) => x.id === m.videoId);
-            return v ? publicVideo(v, me.username) : null; })() : null })) });
+    if (method === 'GET' && seg.length === 3) {
+      const typing = isTyping(other, me.username);
+      return send(res, 200, { typing, peerTyping: typing,
+        typingUser: typing ? '@' + other : null,
+        messages: db.messages.filter((m) =>
+          (m.from === me.username && m.to === other) || (m.from === other && m.to === me.username)).slice(-200)
+          .map((m) => publicMessage(m, me.username)) });
+    }
     if (seg[3] === 'read' && method === 'POST') {
       for (const m of db.messages)
         if (m.from === other && m.to === me.username) {
-          m.readBy = m.readBy || []; if (!m.readBy.includes(me.username)) m.readBy.push(me.username); }
+          m.readBy = m.readBy || [];
+          if (!m.readBy.includes(me.username)) m.readBy.push(me.username);
+          if (!m.readAt) m.readAt = now();
+        }
       save(); return send(res, 200, { ok: true, unread: unreadCounts(me.username) });
     }
     if (method === 'POST' && seg.length === 3) {
@@ -665,16 +808,34 @@ async function route(req, res) {
         shared = realVideos().find((x) => x.id === videoId);
         if (!shared) return send(res, 404, { error: 'vídeo pra enviar não encontrado' });
       }
-      if (!text && !shared) return send(res, 400, { error: 'mensagem vazia' });
+      let kind = String(body.kind || '').trim().toLowerCase();
+      if (!kind) kind = shared ? 'video' : 'text';
+      if (!['text', 'video', 'voice'].includes(kind))
+        return send(res, 400, { error: 'kind inválido (use text, video ou voice)' });
+      const mediaUrl = String(body.mediaUrl || '').trim().slice(0, 500);
+      if (mediaUrl && !(/^\/media\/[A-Za-z0-9][A-Za-z0-9._-]*$/.test(mediaUrl) || mediaUrl.startsWith('https://')))
+        return send(res, 400, { error: 'mediaUrl inválido (use /media/... do upload ou uma URL https)' });
+      if ((kind === 'voice' || kind === 'video') && !mediaUrl && !shared)
+        return send(res, 400, { error: kind === 'voice'
+          ? 'envia o áudio primeiro (POST /api/uploads/audio) e manda o mediaUrl'
+          : 'envia o vídeo primeiro (POST /api/uploads/video) e manda o mediaUrl ou videoId' });
+      const replyTo = String(body.replyTo || '').trim().slice(0, 60);
+      if (replyTo && !db.messages.some((m) => m.id === replyTo &&
+          ((m.from === me.username && m.to === other) || (m.from === other && m.to === me.username))))
+        return send(res, 400, { error: 'replyTo inválido (mensagem não é dessa conversa)' });
+      const duration = Math.min(600, Math.max(0, Math.round(parseFloat(body.duration) || 0)));
+      if (!text && !shared && !mediaUrl) return send(res, 400, { error: 'mensagem vazia' });
       const m = { id: id('m'), from: me.username, to: other,
-        text: text || ('🎬 ' + shared.caption), videoId: shared ? shared.id : '',
-        createdAt: now(), readBy: [me.username] };
+        text: text || (shared ? '🎬 ' + shared.caption : kind === 'voice' ? '🎤 Áudio' : '🎬 Vídeo'),
+        videoId: shared ? shared.id : '', kind, mediaUrl, duration, replyTo,
+        reactions: [], createdAt: now(), readBy: [me.username], readAt: null };
       db.messages.push(m);
-      notify(other, shared ? 'video-message' : 'message', me.username, m.videoId,
-        shared ? 'te enviou um vídeo' : 'te mandou uma mensagem');
+      typingState.delete(me.username + '->' + other); // enviou = parou de digitar
+      notify(other, shared || kind === 'video' ? 'video-message' : kind === 'voice' ? 'voice-message' : 'message',
+        me.username, m.videoId,
+        shared || kind === 'video' ? 'te enviou um vídeo' : kind === 'voice' ? 'te enviou um áudio' : 'te mandou uma mensagem');
       save();
-      return send(res, 201, { message: { ...m, from: '@' + m.from, to: '@' + m.to,
-        video: shared ? publicVideo(shared, me.username) : null } });
+      return send(res, 201, { message: publicMessage(m, me.username) });
     }
   }
 
@@ -682,45 +843,106 @@ async function route(req, res) {
   const liveAlive = (l) => !l.ended && now() - l.lastSeen < 90000;
   if (p === '/api/live' && method === 'GET')
     return send(res, 200, { lives: Object.values(db.lives).filter(liveAlive)
-      .map((l) => ({ id: l.id, username: '@' + l.username, title: l.title, hearts: l.hearts, startedAt: l.startedAt,
-        founder: l.username === FOUNDER_USERNAME, verified: l.username === FOUNDER_USERNAME })) });
+      .map((l) => liveState(l, false)) });
   if (p === '/api/live/start' && method === 'POST') {
     if (needAuth()) return;
     const l = { id: id('live'), username: me.username, title: String(body.title || 'Ao vivo no REVO').slice(0, 120),
-      chat: [], hearts: 0, startedAt: now(), lastSeen: now(), ended: false };
+      chat: [], hearts: 0, startedAt: now(), lastSeen: now(), ended: false,
+      viewers: {}, peakViewers: 0, giftsTotal: 0, giftTotals: {}, reactions: {},
+      pinnedMessage: null, slowModeSec: 0, lastChatAt: {} };
+    touchViewer(l, me.username);
     db.lives[l.id] = l; save();
-    return send(res, 201, { live: { id: l.id, username: '@' + l.username, title: l.title } });
+    return send(res, 201, { live: liveState(l, true) });
   }
   if (seg[0] === 'api' && seg[1] === 'live' && seg[2]) {
     const l = db.lives[seg[2]];
     if (!l || l.ended) return send(res, 404, { error: 'live não encontrada ou encerrada' });
+    ensureLive(l);
     if (seg.length === 3 && method === 'GET')
-      return send(res, 200, { live: { id: l.id, username: '@' + l.username, title: l.title, hearts: l.hearts, chat: l.chat.slice(-100) } });
+      return send(res, 200, { live: liveState(l, true) });
     if (needAuth()) return;
-    if (seg[3] === 'heartbeat' && method === 'POST') { l.lastSeen = now(); save(); return send(res, 200, { ok: true, hearts: l.hearts }); }
+    if (seg[3] === 'heartbeat' && method === 'POST') {
+      // entrar/ficar na live = heartbeat; só o dono mantém a live viva
+      if (l.username === me.username) l.lastSeen = now();
+      touchViewer(l, me.username); save();
+      return send(res, 200, { ok: true, ...liveState(l, true) });
+    }
+    if (seg[3] === 'leave' && method === 'POST') {
+      delete l.viewers[me.username]; save();
+      return send(res, 200, { ok: true, ...liveState(l, false) });
+    }
     if (seg[3] === 'end' && method === 'POST') {
       if (l.username !== me.username) return send(res, 403, { error: 'só o dono encerra' });
-      l.ended = true; save(); return send(res, 200, { ok: true });
+      l.ended = true; save();
+      return send(res, 200, { ok: true, ...liveState(l, false) });
+    }
+    if (seg[3] === 'react' && method === 'POST') {
+      let emoji = String(body.emoji || '❤️').trim();
+      if (emoji === '❤') emoji = '❤️';
+      if (!REACTION_EMOJIS.includes(emoji))
+        return send(res, 400, { error: 'reação não aceita (use ❤️ 😂 🔥 👏 😮)' });
+      l.hearts += 1;
+      l.reactions[emoji] = (l.reactions[emoji] || 0) + 1;
+      touchViewer(l, me.username); save();
+      return send(res, 200, { ok: true, emoji, ...liveState(l, false) });
+    }
+    if (seg[3] === 'control' && method === 'POST') {
+      if (l.username !== me.username)
+        return send(res, 403, { error: 'só o dono da live controla (fixar, modo lento, título)' });
+      const action = String(body.action || '').trim().toLowerCase();
+      if (action === 'pin') {
+        const entry = l.chat.find((c) => c.id === String(body.messageId || ''));
+        if (!entry) return send(res, 404, { error: 'mensagem do chat não encontrada pra fixar' });
+        l.pinnedMessage = entry;
+      } else if (action === 'unpin') {
+        l.pinnedMessage = null;
+      } else if (action === 'slowmode') {
+        const sec = parseInt(body.seconds ?? body.slowModeSec, 10);
+        if (![0, 3, 5, 10, 30].includes(sec))
+          return send(res, 400, { error: 'modo lento inválido (use 0, 3, 5, 10 ou 30 segundos)' });
+        l.slowModeSec = sec;
+      } else if (action === 'title') {
+        const title = String(body.title || '').trim().slice(0, 120);
+        if (!title) return send(res, 400, { error: 'título vazio' });
+        l.title = title;
+      } else {
+        return send(res, 400, { error: 'ação inválida (use pin, unpin, slowmode ou title)' });
+      }
+      l.lastSeen = now(); save();
+      return send(res, 200, { ok: true, action, ...liveState(l, true) });
     }
     if (seg[3] === 'chat' && method === 'POST') {
       const text = String(body.text || '').trim().slice(0, 300);
       if (!text) return send(res, 400, { error: 'mensagem vazia' });
+      if (l.slowModeSec > 0 && l.username !== me.username) {
+        const waitMs = l.slowModeSec * 1000 - (now() - (l.lastChatAt[me.username] || 0));
+        if (waitMs > 0) {
+          const retryAfter = Math.ceil(waitMs / 1000);
+          return send(res, 429, { error: 'modo lento: espera ' + retryAfter + 's pra mandar outra',
+            retryAfter, retryAfterSec: retryAfter, slowModeSec: l.slowModeSec });
+        }
+      }
       const entry = { id: id('lc'), username: '@' + me.username, name: me.name, text, createdAt: now(),
         founder: me.username === FOUNDER_USERNAME, verified: me.username === FOUNDER_USERNAME };
       l.chat.push(entry);
       if (l.chat.length > 500) l.chat = l.chat.slice(-500);
-      save(); return send(res, 201, { ok: true, message: entry, chat: l.chat.slice(-100), hearts: l.hearts });
+      l.lastChatAt[me.username] = now();
+      touchViewer(l, me.username);
+      save(); return send(res, 201, { ok: true, message: entry, ...liveState(l, true) });
     }
     if (seg[3] === 'gift' && method === 'POST') {
       const value = Math.min(1000, Math.max(1, parseInt(body.value, 10) || 1));
       const gift = String(body.gift || 'presente').slice(0, 80);
       l.hearts += value;
+      l.giftsTotal += value;
+      l.giftTotals[me.username] = (l.giftTotals[me.username] || 0) + value;
       const entry = { id: id('lg'), username: '@' + me.username, name: me.name,
-        text: 'enviou ' + gift + ' (+' + value + ')', gift, value, createdAt: now(),
+        text: 'enviou ' + gift + ' (+' + value + ')', gift, value, system: true, createdAt: now(),
         founder: me.username === FOUNDER_USERNAME, verified: me.username === FOUNDER_USERNAME };
       l.chat.push(entry); if (l.chat.length > 500) l.chat = l.chat.slice(-500);
+      touchViewer(l, me.username);
       notify(l.username, 'live-gift', me.username, '', 'enviou ' + gift + ' na sua LIVE');
-      save(); return send(res, 200, { hearts: l.hearts, message: entry, chat: l.chat.slice(-100) });
+      save(); return send(res, 200, { ok: true, message: entry, ...liveState(l, true) });
     }
   }
 

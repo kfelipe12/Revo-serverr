@@ -1,12 +1,14 @@
 'use strict';
-/* Teste v16: sobe o servidor com banco temporário que já contém demo antigo
+/* Teste v17: sobe o servidor com banco temporário que já contém demo antigo
  * e exercita migração, presença/pessoas reais, upload de vídeo real + Range,
- * publicar, feed da outra conta, seguir/comentar/responder/republicar/DM/LIVE. */
+ * publicar, feed da outra conta, seguir/comentar/responder/republicar,
+ * DM premium (digitando/reação/lido/resposta/voz) e LIVE premium
+ * (espectadores/pico/ranking/reação/fixar/modo lento). */
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
 
-const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'revo16-'));
+const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'revo17-'));
 process.env.REVO_FOUNDER_CLAIM_CODE = 'codigo-secreto-teste';
 process.env.FLUXO_DB = path.join(tmp, 'data.json');
 process.env.REVO_UPLOAD_DIR = path.join(tmp, 'data', 'uploads');
@@ -37,7 +39,7 @@ fs.writeFileSync(process.env.FLUXO_DB, JSON.stringify({
 }));
 const server = require('./server');
 
-let base, token, token2, videoId, liveId, mediaUrl, fails = 0;
+let base, token, token2, token3, videoId, liveId, mediaUrl, dmId, liveChatId, fails = 0;
 function check(name, cond, extra) {
   console.log((cond ? 'OK  ' : 'FAIL') + ' ' + name + (cond ? '' : '  ' + JSON.stringify(extra || '')));
   if (!cond) fails++;
@@ -54,7 +56,8 @@ server.listen(0, async () => {
   base = 'http://127.0.0.1:' + server.address().port;
   try {
     let r = await call('GET', '/api/health');
-    check('health v16 + features', r.status === 200 && r.json.ok && r.json.version === '16.0.0' &&
+    check('health v17 + features', r.status === 200 && r.json.ok && r.json.version === '17.0.0' &&
+      r.json.features.chatV2 === true && r.json.features.liveV2 === true &&
       r.json.features.realVideoUpload === true && r.json.features.presence === true &&
       r.json.features.realPeopleOnly === true, r.json);
     check('health fundador ainda não reivindicado', r.json.founder.username === '@kaua_022_' &&
@@ -82,6 +85,8 @@ server.listen(0, async () => {
     check('register fundador reservado -> 403', r.status === 403 && /reservado/.test(r.json.error), r);
     r = await call('POST', '/api/auth/claim-founder', { claimCode: 'errado', password: 'senha123' });
     check('claim código errado -> 403', r.status === 403, r);
+    r = await call('POST', '/api/auth/claim-founder', { email: 'kfelipee581@gmail.com', password: 'senha123' });
+    check('claim só com e-mail do fundador -> 403 (exige código secreto)', r.status === 403, r);
     r = await call('POST', '/api/auth/claim-founder', { claimCode: 'codigo-secreto-teste', password: 'senha123', name: 'Kaua' });
     check('claim fundador', r.status === 200 && !!r.json.token && r.json.user.founder === true &&
       r.json.user.verified === true && r.json.user.claimed === true, r); token = r.json.token;
@@ -172,9 +177,87 @@ server.listen(0, async () => {
     // DM (texto + vídeo) e notificações
     r = await call('POST', '/api/messages/bia.teste', { text: 'oi bia!', videoId }, token);
     check('DM com vídeo', r.status === 201 && r.json.message.videoId === videoId &&
-      r.json.message.video.mediaUrl === mediaUrl, r);
+      r.json.message.video.mediaUrl === mediaUrl && r.json.message.kind === 'video' &&
+      r.json.message.readAt === null && Array.isArray(r.json.message.reactions), r);
+    dmId = r.json.message.id;
     r = await call('GET', '/api/messages/kaua_022_', undefined, token2);
-    check('receber DM', r.status === 200 && r.json.messages.length === 1, r);
+    check('receber DM', r.status === 200 && r.json.messages.length === 1 &&
+      r.json.typing === false, r);
+
+    // chat premium v17: digitando, reação, lido, resposta, voz
+    r = await call('POST', '/api/typing', { to: '@kaua_022_', typing: true }, token2);
+    check('typing POST', r.status === 200 && r.json.ok === true && r.json.typing === true, r);
+    r = await call('GET', '/api/messages/bia.teste', undefined, token);
+    check('conversa mostra digitando do outro (<4s)', r.status === 200 && r.json.typing === true &&
+      r.json.typingUser === '@bia.teste' && r.json.messages[0].kind === 'video' &&
+      'readAt' in r.json.messages[0] && 'replyTo' in r.json.messages[0] &&
+      'mediaUrl' in r.json.messages[0] && 'duration' in r.json.messages[0], r.json);
+    r = await call('POST', '/api/typing', { to: '@kaua_022_', typing: false }, token2);
+    check('typing false limpa', r.status === 200 && r.json.typing === false, r);
+    r = await call('GET', '/api/messages/bia.teste', undefined, token);
+    check('digitando some após limpar', r.status === 200 && r.json.typing === false, r.json.typing);
+    r = await call('POST', '/api/auth/register', { username: 'caio.teste', password: 'senha999', name: 'Caio' });
+    check('register terceira conta (não participante)', r.status === 201, r); token3 = r.json.token;
+    r = await call('POST', '/api/messages/' + dmId + '/react', { emoji: '🔥' }, token3);
+    check('reagir fora da conversa -> 403', r.status === 403, r);
+    r = await call('POST', '/api/messages/' + dmId + '/react', { emoji: '💩' }, token2);
+    check('reação fora da lista -> 400', r.status === 400, r);
+    r = await call('POST', '/api/messages/' + dmId + '/react', { emoji: '❤️' }, token2);
+    check('reagir ❤️', r.status === 200 && r.json.reacted === true &&
+      r.json.reactions.length === 1 && r.json.reactions[0].emoji === '❤️' &&
+      r.json.reactions[0].users.includes('@bia.teste'), r);
+    r = await call('POST', '/api/messages/' + dmId + '/react', { emoji: '❤️' }, token2);
+    check('reagir de novo desfaz (toggle)', r.status === 200 && r.json.reacted === false &&
+      r.json.reactions.length === 0, r);
+    r = await call('POST', '/api/messages/' + dmId + '/react', { emoji: '🔥' }, token2);
+    check('reagir 🔥 fica na mensagem', r.status === 200 && r.json.message.reactions[0].emoji === '🔥', r);
+    r = await call('POST', '/api/messages/' + dmId + '/read', {}, token2);
+    check('read por id grava readAt', r.status === 200 && r.json.readAt > 0 &&
+      r.json.message.readAt === r.json.readAt, r);
+    r = await call('GET', '/api/messages/bia.teste', undefined, token);
+    check('remetente vê readAt + reação', r.status === 200 &&
+      r.json.messages.find((m) => m.id === dmId).readAt > 0 &&
+      r.json.messages.find((m) => m.id === dmId).reactions[0].users.includes('@bia.teste'), r.json.messages);
+    r = await call('POST', '/api/messages/kaua_022_', { text: 'recebido!', replyTo: dmId }, token2);
+    check('responder com replyTo', r.status === 201 && r.json.message.replyTo === dmId &&
+      r.json.message.kind === 'text', r);
+    r = await call('POST', '/api/messages/kaua_022_', { text: 'x', replyTo: 'm-nao-existe' }, token2);
+    check('replyTo inválido -> 400', r.status === 400, r);
+    r = await call('POST', '/api/messages/bia.teste/read', {}, token);
+    check('read da conversa (legado) grava readAt', r.status === 200 && r.json.ok === true, r);
+    r = await call('GET', '/api/messages/kaua_022_', undefined, token2);
+    check('readAt do legado visível', r.json.messages.some((m) => m.text === 'recebido!' && m.readAt > 0),
+      r.json.messages);
+    r = await call('POST', '/api/messages/bia.teste', { kind: 'voice', mediaUrl: 'http://inseguro.exemplo/a.m4a' }, token);
+    check('mediaUrl http -> 400 (só /media/ ou https)', r.status === 400, r);
+    r = await call('POST', '/api/messages/bia.teste', { kind: 'sticker', text: 'oi' }, token);
+    check('kind inválido -> 400', r.status === 400, r);
+    // upload de áudio + mensagem de voz
+    const m4a = Buffer.concat([Buffer.from([0, 0, 0, 24]), Buffer.from('ftypM4A '), Buffer.alloc(48, 3)]);
+    let au = await fetch(base + '/api/uploads/audio', { method: 'POST',
+      headers: { 'Content-Type': 'audio/mp4' }, body: m4a });
+    check('upload áudio sem auth -> 401', au.status === 401, au.status);
+    au = await fetch(base + '/api/uploads/audio', { method: 'POST',
+      headers: { 'Content-Type': 'text/plain', Authorization: 'Bearer ' + token2 }, body: 'oi' });
+    check('upload áudio tipo errado -> 415', au.status === 415, au.status);
+    au = await fetch(base + '/api/uploads/audio', { method: 'POST',
+      headers: { 'Content-Type': 'audio/mp4', Authorization: 'Bearer ' + token2 }, body: m4a });
+    const auJson = await au.json().catch(() => ({}));
+    check('upload m4a -> 201 mediaUrl .m4a', au.status === 201 &&
+      /^\/media\/[A-Za-z0-9._-]+\.m4a$/.test(auJson.mediaUrl) && auJson.size === m4a.length, auJson);
+    const audioUrl = auJson.mediaUrl;
+    mr = await fetch(base + audioUrl, { headers: { Range: 'bytes=0-3' } });
+    check('áudio em /media com Range -> 206', mr.status === 206 &&
+      (mr.headers.get('content-type') || '').startsWith('audio/'), { status: mr.status, ct: mr.headers.get('content-type') });
+    await mr.arrayBuffer();
+    r = await call('POST', '/api/messages/kaua_022_',
+      { kind: 'voice', mediaUrl: audioUrl, duration: 7 }, token2);
+    check('mensagem de voz', r.status === 201 && r.json.message.kind === 'voice' &&
+      r.json.message.mediaUrl === audioUrl && r.json.message.duration === 7, r);
+    r = await call('GET', '/api/messages/bia.teste', undefined, token);
+    check('receber voz na conversa', r.status === 200 &&
+      r.json.messages.some((m) => m.kind === 'voice' && m.mediaUrl === audioUrl && m.duration === 7),
+      r.json.messages.map((m) => m.kind));
     r = await call('POST', '/api/messages/lia.danca', { text: 'oi demo' }, token);
     check('DM pra pessoa inexistente -> 404', r.status === 404, r);
     r = await call('GET', '/api/notifications', undefined, token);
@@ -184,11 +267,75 @@ server.listen(0, async () => {
     r = await call('GET', '/api/live');
     check('live lista vazia (sem fingir)', r.status === 200 && r.json.lives.length === 0, r);
     r = await call('POST', '/api/live/start', { title: 'Live do Kaua' }, token);
-    check('iniciar live', r.status === 201 && !!r.json.live.id, r); liveId = r.json.live.id;
+    check('iniciar live', r.status === 201 && !!r.json.live.id && r.json.live.viewers === 1 &&
+      r.json.live.peakViewers === 1 && r.json.live.slowModeSec === 0 &&
+      r.json.live.pinnedMessage === null, r); liveId = r.json.live.id;
+    r = await call('POST', '/api/live/' + liveId + '/heartbeat', {}, token);
+    check('heartbeat dono: viewers/peak/campos v17', r.status === 200 && r.json.viewers === 1 &&
+      r.json.peakViewers === 1 && r.json.giftsTotal === 0 &&
+      Array.isArray(r.json.giftLeaderboard) && r.json.hearts === 0, r);
+    r = await call('POST', '/api/live/' + liveId + '/heartbeat', {}, token2);
+    check('heartbeat espectadora entra (viewers=2)', r.status === 200 && r.json.viewers === 2 &&
+      r.json.peakViewers === 2, r);
+    r = await call('POST', '/api/live/' + liveId + '/heartbeat', {}, token2);
+    check('heartbeat repetido não duplica espectador', r.status === 200 && r.json.viewers === 2, r);
     r = await call('POST', '/api/live/' + liveId + '/chat', { text: 'salve!' }, token2);
-    check('chat da live', r.status === 201 && r.json.message.text === 'salve!', r);
+    check('chat da live', r.status === 201 && r.json.message.text === 'salve!' &&
+      r.json.viewers === 2, r);
+    liveChatId = r.json.message.id;
     r = await call('POST', '/api/live/' + liveId + '/gift', { value: 5, gift: '❤️ Coração' }, token2);
-    check('presente na live', r.status === 200 && r.json.hearts === 5, r);
+    check('presente na live + ranking', r.status === 200 && r.json.hearts === 5 &&
+      r.json.giftsTotal === 5 && r.json.giftLeaderboard.length === 1 &&
+      r.json.giftLeaderboard[0].username === '@bia.teste' && r.json.giftLeaderboard[0].total === 5 &&
+      r.json.chat.some((c) => c.system === true && /Coração/.test(c.text)), r);
+    r = await call('POST', '/api/live/' + liveId + '/gift', { value: 2, gift: '🔥 Fogo' }, token);
+    check('ranking ordenado top presenteadores', r.status === 200 && r.json.giftsTotal === 7 &&
+      r.json.giftLeaderboard[0].username === '@bia.teste' &&
+      r.json.giftLeaderboard[1].username === '@kaua_022_' && r.json.giftLeaderboard[1].total === 2, r);
+    r = await call('POST', '/api/live/' + liveId + '/react', { emoji: '🔥' }, token2);
+    check('reação na live soma hearts/reactions', r.status === 200 && r.json.hearts === 8 &&
+      r.json.reactions['🔥'] === 1 && r.json.viewers === 2, r);
+    r = await call('POST', '/api/live/' + liveId + '/react', { emoji: '💩' }, token2);
+    check('reação live fora da lista -> 400', r.status === 400, r);
+    r = await call('POST', '/api/live/' + liveId + '/control',
+      { action: 'pin', messageId: liveChatId }, token2);
+    check('control por não-dono -> 403', r.status === 403, r);
+    r = await call('POST', '/api/live/' + liveId + '/control',
+      { action: 'slowmode', seconds: 5 }, token2);
+    check('slowmode por não-dono -> 403', r.status === 403, r);
+    r = await call('POST', '/api/live/' + liveId + '/control',
+      { action: 'pin', messageId: liveChatId }, token);
+    check('dono fixa mensagem', r.status === 200 && r.json.pinnedMessage &&
+      r.json.pinnedMessage.id === liveChatId && r.json.pinnedMessage.text === 'salve!', r);
+    r = await call('POST', '/api/live/' + liveId + '/control',
+      { action: 'slowmode', seconds: 7 }, token);
+    check('slowmode inválido -> 400', r.status === 400, r);
+    r = await call('POST', '/api/live/' + liveId + '/control',
+      { action: 'slowmode', seconds: 5 }, token);
+    check('dono liga modo lento 5s', r.status === 200 && r.json.slowModeSec === 5, r);
+    r = await call('POST', '/api/live/' + liveId + '/chat', { text: 'de novo!' }, token2);
+    check('modo lento bloqueia não-dono -> 429 retryAfter', r.status === 429 &&
+      r.json.retryAfter >= 1 && r.json.slowModeSec === 5, r);
+    r = await call('POST', '/api/live/' + liveId + '/chat', { text: 'dono fala livre' }, token);
+    check('dono isento do modo lento', r.status === 201, r);
+    r = await call('POST', '/api/live/' + liveId + '/control',
+      { action: 'title', title: 'Live premium 🔥' }, token);
+    check('dono troca título', r.status === 200 && r.json.title === 'Live premium 🔥', r);
+    r = await call('POST', '/api/live/' + liveId + '/control', { action: 'unpin' }, token);
+    check('dono desafixa', r.status === 200 && r.json.pinnedMessage === null, r);
+    r = await call('POST', '/api/live/' + liveId + '/control',
+      { action: 'slowmode', seconds: 0 }, token);
+    check('dono desliga modo lento', r.status === 200 && r.json.slowModeSec === 0, r);
+    r = await call('POST', '/api/live/' + liveId + '/leave', {}, token2);
+    check('leave sai dos viewers, pico fica', r.status === 200 && r.json.viewers === 1 &&
+      r.json.peakViewers === 2, r);
+    r = await call('GET', '/api/live/' + liveId);
+    check('GET live com estado v17', r.status === 200 && r.json.live.viewers === 1 &&
+      r.json.live.peakViewers === 2 && r.json.live.giftsTotal === 7 &&
+      r.json.live.title === 'Live premium 🔥' && Array.isArray(r.json.live.chat), r.json.live);
+    r = await call('GET', '/api/live');
+    check('lista lives com viewers', r.status === 200 && r.json.lives.length === 1 &&
+      r.json.lives[0].viewers === 1 && r.json.lives[0].peakViewers === 2, r.json.lives);
     r = await call('POST', '/api/live/' + liveId + '/end', {}, token);
     check('encerrar live', r.status === 200, r);
 

@@ -1,12 +1,16 @@
-# REVO server 👑 v16.0.0
+# REVO server 👑 v17.0.0
 
 Backend do app **REVO**: conta obrigatória (usuário, **e-mail**, **Google**, **Facebook**),
 **conta fundadora oficial @kaua_022_** reservada/verificada, **upload de vídeo
 real** (arquivo guardado no servidor, servido com Range), **presença online**
 (heartbeat) e **pessoas reais** (`/api/people` — só contas registradas, sem
 demo), publicar, curtir, comentar/responder, **republicar + quem republicou**,
-seguir, **DM com vídeo no chat**, **notificações reais**, seguidores e LIVE.
-**Zero dependências** — só Node ≥ 18.
+seguir, **DM premium** (digitando…, reações ❤️😂🔥👏😮, lido com `readAt`,
+responder com `replyTo`, **mensagem de voz** com upload de áudio e vídeo),
+**notificações reais**, seguidores e **LIVE premium** (espectadores únicos
+com pico, ranking de presentes, reações, mensagem fixada, modo lento e
+título — controles só do dono). **Zero dependências** — só Node ≥ 18.
+Tudo retrocompatível com a v16: rotas e campos antigos continuam valendo.
 
 **v16 sem demo:** nenhum vídeo/pessoa de exemplo é semeado; a migração expurga
 vídeos `demo` e o antigo `founder-welcome` de bancos existentes. Feed, busca e
@@ -18,7 +22,7 @@ real). Feed vazio é vazio de verdade — o app mostra estado vazio honesto.
 ```bash
 cd fluxo-server
 node server.js          # http://localhost:8787
-node test.js            # teste v16 (44 verificações)
+node test.js            # teste v17 (91 verificações)
 curl localhost:8787/api/health
 ```
 
@@ -39,7 +43,7 @@ Sem servidor configurado o app continua funcionando 100% offline.
 3. Deploy. A URL pública fica `https://fluxo-server.onrender.com`
    (confere o nome exato no painel).
 4. Testa: abre `https://SUA-URL/api/health` no navegador — tem que voltar
-   `{"ok":true,"app":"REVO","version":"16.0.0","features":{"realVideoUpload":true,"presence":true,"realPeopleOnly":true},...}`.
+   `{"ok":true,"app":"REVO","version":"17.0.0","features":{"chatV2":true,"liveV2":true,"realVideoUpload":true,"presence":true,"realPeopleOnly":true},...}`.
 5. No app FLUXO: **Configurações → Servidor online → URL do servidor**,
    cola a URL, liga **Modo online** e entra/cria conta.
    (Opcional: **Só no Wi-Fi** pra não gastar dados móveis.)
@@ -52,6 +56,13 @@ Outros hosts: Railway (New Project → Deploy from repo → Start
 do Render ele fica em `/tmp` e **some a cada restart/deploy**. Pra valer:
 disco persistente do Render apontando `FLUXO_DB=/data/data.json`, ou trocar
 `load/save` por Postgres/SQLite mantendo as rotas.
+
+🎤 **Áudio de verdade (v17):** `POST /api/uploads/audio` (auth, corpo cru,
+`Content-Type: audio/mp4|x-m4a|mpeg|ogg|wav|webm` → m4a/mp3/ogg/wav/webm,
+máx. **10 MB**) devolve o mesmo `201 {id, mediaUrl, size, contentType}` e o
+arquivo é servido em `GET /media/<arquivo>` com Range, igual ao vídeo.
+Depois manda a mensagem de voz com
+`POST /api/messages/:username {kind:"voice", mediaUrl, duration}`.
 
 🎬 **Vídeo de verdade (v16):** `POST /api/uploads/video` (auth, corpo cru,
 `Content-Type: video/mp4|webm|quicktime|x-m4v`, máx. **50 MB**) guarda o
@@ -97,7 +108,8 @@ Auth: header `Authorization: Bearer <token>` (vale 30 dias).
 | `/api/presence` | POST 🔒 | heartbeat de presença (online = visto há <45s) |
 | `/api/people` | GET | só contas reais: `{people:[{username,name,online,lastSeen,followers,following,founder,verified,followingByMe}]}` (fundador não reivindicado fica fora) |
 | `/api/uploads/video` | POST 🔒 | upload cru do arquivo (mp4/webm/mov/m4v, ≤50 MB) → `{id,mediaUrl,size,contentType}` |
-| `/media/<arquivo>` | GET | arquivo do vídeo, com Range/206 |
+| `/api/uploads/audio` | POST 🔒 | upload cru de áudio (m4a/mp3/ogg/wav/webm, ≤10 MB) → `{id,mediaUrl,size,contentType}` |
+| `/media/<arquivo>` | GET | arquivo de vídeo/áudio, com Range/206 |
 | `/api/feed?limit=&mood=&following=1` | GET | feed só de vídeos reais (com `reposts`/`repostedBy`) |
 | `/api/videos` | POST 🔒 | publicar (metadados + `mediaUrl` obrigatório do upload) |
 | `/api/videos/:id` | GET/DELETE 🔒 | ver / apagar (dono) |
@@ -109,12 +121,22 @@ Auth: header `Authorization: Bearer <token>` (vale 30 dias).
 | `/api/users/:username` | GET | perfil + vídeos + `repostedVideos` |
 | `/api/users/:username/follow` | POST 🔒 | seguir/deixar de seguir |
 | `/api/search?q=` | GET | buscar vídeos e usuários |
-| `/api/conversations` | GET 🔒 | minhas conversas |
-| `/api/messages/:username` | GET/POST 🔒 | conversa |
-| `/api/live` | GET | lives reais acontecendo agora |
+| `/api/conversations` | GET 🔒 | minhas conversas (com `typing` por conversa) |
+| `/api/typing` | POST 🔒 | `{to, typing}` — digitando… (expira em 4s) |
+| `/api/messages/:username` | GET/POST 🔒 | conversa (`typing` do outro + mensagens com `kind/mediaUrl/duration/replyTo/reactions/readAt`) / enviar `{text?, kind?: text\|video\|voice, mediaUrl? (/media/ ou https), replyTo?, duration?, videoId?}` |
+| `/api/messages/:username/read` | POST 🔒 | marcar conversa como lida (grava `readAt`) |
+| `/api/messages/:id/react` | POST 🔒 | `{emoji}` ❤️😂🔥👏😮 — reagir/desfazer (toggle, só participantes) |
+| `/api/messages/:id/read` | POST 🔒 | marcar 1 mensagem como lida (`readAt`) |
+| `/api/live` | GET | lives reais agora (com `viewers/peakViewers/giftsTotal/...`) |
 | `/api/live/start` | POST 🔒 | iniciar live |
-| `/api/live/:id` | GET | live + chat |
-| `/api/live/:id/chat` · `/gift` · `/heartbeat` · `/end` | POST 🔒 | chat, presente, manter viva, encerrar |
+| `/api/live/:id` | GET | live + chat + estado premium |
+| `/api/live/:id/heartbeat` | POST 🔒 | entrar/ficar (espectador único <20s) → `viewers, peakViewers, giftsTotal, giftLeaderboard (top 5), pinnedMessage, slowModeSec, hearts, reactions, chat` |
+| `/api/live/:id/leave` | POST 🔒 | sair da live |
+| `/api/live/:id/chat` | POST 🔒 | chat (modo lento vale pra não-dono: 429 + `retryAfter`) |
+| `/api/live/:id/gift` | POST 🔒 | presente (soma `giftsTotal` + ranking + mensagem de sistema no chat) |
+| `/api/live/:id/react` | POST 🔒 | `{emoji}` — reação soma `hearts`/`reactions` |
+| `/api/live/:id/control` | POST 🔒 | só dono: `{action: pin\|unpin\|slowmode\|title, messageId?, seconds?: 0\|3\|5\|10, title?}` |
+| `/api/live/:id/end` | POST 🔒 | encerrar (só dono) |
 
 🔒 = precisa do token. Senhas guardadas com scrypt + salt; token guardado
 só como hash. Rate limit de 240 req/min por IP.
@@ -126,11 +148,15 @@ atualizam `lastSeen`; online = visto há menos de 45 segundos.
 ## Variáveis de ambiente
 
 `PORT`, `FLUXO_DB`, `FLUXO_CORS`, `REVO_UPLOAD_DIR` (padrão: `data/uploads`
-ao lado do banco), `REVO_FOUNDER_CLAIM_CODE`, `REVO_FOUNDER_EMAIL`,
-`GOOGLE_CLIENT_ID`, `FACEBOOK_APP_ID`, `FACEBOOK_APP_SECRET`.
+ao lado do banco), `REVO_FOUNDER_CLAIM_CODE` (**secreto, só no host** — é
+ele que reivindica a conta fundadora; e-mail sozinho nunca reivindica),
+`REVO_FOUNDER_EMAIL` (opcional: sobrescreve o e-mail padrão do fundador,
+usado só pra reconhecer o dono em login Google/Facebook verificado e pra
+reservar esse e-mail no cadastro), `GOOGLE_CLIENT_ID`, `FACEBOOK_APP_ID`,
+`FACEBOOK_APP_SECRET`.
 
 
-## Atualizar o servidor que já está no Render (v16)
+## Atualizar o servidor que já está no Render (v17)
 
 1. No GitHub `kfelipe12/Revo-serverr`: **Add file → Upload files** e sobe
    `server.js`, `test.js` e `README.md` novos (sobrescreve) → **Commit changes**.
