@@ -1,17 +1,24 @@
-# REVO server 👑 v3 (app v12)
+# REVO server 👑 v16.0.0
 
 Backend do app **REVO**: conta obrigatória (usuário, **e-mail**, **Google**, **Facebook**),
-**conta fundadora oficial @kaua_022_** reservada/verificada, feed cheio de
-catálogo original, publicar, curtir, comentar, **republicar + quem republicou**,
-seguir, **DM com vídeo no chat**, **notificações reais** (seguiu/curtiu/
-comentou/republicou/mensagem/vídeo novo), seguidores e LIVE. **Zero dependências** — só Node ≥ 18.
+**conta fundadora oficial @kaua_022_** reservada/verificada, **upload de vídeo
+real** (arquivo guardado no servidor, servido com Range), **presença online**
+(heartbeat) e **pessoas reais** (`/api/people` — só contas registradas, sem
+demo), publicar, curtir, comentar/responder, **republicar + quem republicou**,
+seguir, **DM com vídeo no chat**, **notificações reais**, seguidores e LIVE.
+**Zero dependências** — só Node ≥ 18.
+
+**v16 sem demo:** nenhum vídeo/pessoa de exemplo é semeado; a migração expurga
+vídeos `demo` e o antigo `founder-welcome` de bancos existentes. Feed, busca e
+perfil só mostram vídeos reais enviados (`mediaUrl` não vazio, autor com conta
+real). Feed vazio é vazio de verdade — o app mostra estado vazio honesto.
 
 ## Rodar local
 
 ```bash
 cd fluxo-server
 node server.js          # http://localhost:8787
-node test.js            # teste de fumaça (61 verificações)
+node test.js            # teste v16 (44 verificações)
 curl localhost:8787/api/health
 ```
 
@@ -32,7 +39,7 @@ Sem servidor configurado o app continua funcionando 100% offline.
 3. Deploy. A URL pública fica `https://fluxo-server.onrender.com`
    (confere o nome exato no painel).
 4. Testa: abre `https://SUA-URL/api/health` no navegador — tem que voltar
-   `{"ok":true,"app":"REVO","version":"3.0.0",...}`.
+   `{"ok":true,"app":"REVO","version":"16.0.0","features":{"realVideoUpload":true,"presence":true,"realPeopleOnly":true},...}`.
 5. No app FLUXO: **Configurações → Servidor online → URL do servidor**,
    cola a URL, liga **Modo online** e entra/cria conta.
    (Opcional: **Só no Wi-Fi** pra não gastar dados móveis.)
@@ -46,10 +53,15 @@ do Render ele fica em `/tmp` e **some a cada restart/deploy**. Pra valer:
 disco persistente do Render apontando `FLUXO_DB=/data/data.json`, ou trocar
 `load/save` por Postgres/SQLite mantendo as rotas.
 
-⚠️ **Vídeo de verdade:** `POST /api/videos` guarda os *metadados* +
-`mediaUrl`. O arquivo do vídeo vai pra um storage (S3, Cloudinary, R2…)
-e a URL dele entra no `mediaUrl`. Upload direto pro servidor não está
-incluído de propósito (banda/disco).
+🎬 **Vídeo de verdade (v16):** `POST /api/uploads/video` (auth, corpo cru,
+`Content-Type: video/mp4|webm|quicktime|x-m4v`, máx. **50 MB**) guarda o
+arquivo em `data/uploads` ao lado do banco (ou em `REVO_UPLOAD_DIR`) e devolve
+`201 {id, mediaUrl:"/media/<arquivo>", size, contentType}`. Depois
+`POST /api/videos` publica com esse `mediaUrl` (obrigatório — sem arquivo, sem
+post). `GET /media/<arquivo>` serve o vídeo com **Range (206)**, pro player
+tocar e avançar sem baixar tudo. ⚠️ No Render free o disco some a cada
+restart/deploy junto com o JSON — pra valer, disco persistente apontando
+`FLUXO_DB` e `REVO_UPLOAD_DIR` pra ele.
 
 ## Login Google / Facebook (OAuth real, precisa configurar)
 
@@ -82,8 +94,12 @@ Auth: header `Authorization: Bearer <token>` (vale 30 dias).
 | `/api/auth/login` | POST | `{username ou email, password}` → `{token, user}` |
 | `/api/auth/oauth` | POST | `{provider: "google", idToken}` ou `{provider:"facebook", accessToken}` |
 | `/api/me` | GET/PATCH | meu perfil / editar nome e bio |
-| `/api/feed?limit=&mood=&following=1` | GET | feed (com `reposts`/`repostedBy`) |
-| `/api/videos` | POST 🔒 | publicar (metadados + `mediaUrl`) |
+| `/api/presence` | POST 🔒 | heartbeat de presença (online = visto há <45s) |
+| `/api/people` | GET | só contas reais: `{people:[{username,name,online,lastSeen,followers,following,founder,verified,followingByMe}]}` (fundador não reivindicado fica fora) |
+| `/api/uploads/video` | POST 🔒 | upload cru do arquivo (mp4/webm/mov/m4v, ≤50 MB) → `{id,mediaUrl,size,contentType}` |
+| `/media/<arquivo>` | GET | arquivo do vídeo, com Range/206 |
+| `/api/feed?limit=&mood=&following=1` | GET | feed só de vídeos reais (com `reposts`/`repostedBy`) |
+| `/api/videos` | POST 🔒 | publicar (metadados + `mediaUrl` obrigatório do upload) |
 | `/api/videos/:id` | GET/DELETE 🔒 | ver / apagar (dono) |
 | `/api/videos/:id/like` | POST 🔒 | curtir/descurtir |
 | `/api/videos/:id/repost` | POST 🔒 | republicar/desfazer → `{reposted, reposts, repostedBy}` |
@@ -103,17 +119,18 @@ Auth: header `Authorization: Bearer <token>` (vale 30 dias).
 🔒 = precisa do token. Senhas guardadas com scrypt + salt; token guardado
 só como hash. Rate limit de 240 req/min por IP.
 
-Os 5 vídeos iniciais do feed são catálogo de exemplo marcados `demo:true`
-— não são usuários online fingidos, e a lista de LIVE só mostra lives
-reais iniciadas pela API.
+Sem catálogo demo: o feed nasce vazio e enche só com upload real de contas
+reais. Presença: qualquer pedido autenticado e o `POST /api/presence`
+atualizam `lastSeen`; online = visto há menos de 45 segundos.
 
 ## Variáveis de ambiente
 
-Veja `.env.example`: `PORT`, `FLUXO_DB`, `FLUXO_CORS`,
+`PORT`, `FLUXO_DB`, `FLUXO_CORS`, `REVO_UPLOAD_DIR` (padrão: `data/uploads`
+ao lado do banco), `REVO_FOUNDER_CLAIM_CODE`, `REVO_FOUNDER_EMAIL`,
 `GOOGLE_CLIENT_ID`, `FACEBOOK_APP_ID`, `FACEBOOK_APP_SECRET`.
 
 
-## Atualizar o servidor que já está no Render (v12)
+## Atualizar o servidor que já está no Render (v16)
 
 1. No GitHub `kfelipe12/Revo-serverr`: **Add file → Upload files** e sobe
    `server.js`, `test.js` e `README.md` novos (sobrescreve) → **Commit changes**.
@@ -121,11 +138,12 @@ Veja `.env.example`: `PORT`, `FLUXO_DB`, `FLUXO_CORS`,
 2. No Render → teu serviço → **Environment**: adiciona
    `REVO_FOUNDER_CLAIM_CODE` com um código secreto que só tu sabe
    (ex.: uma frase forte). Salva (ele reinicia).
-3. Abre o REVO 12.0 → onboarding → **👑 Sou o Kaua** → digita o código,
+3. Abre o REVO → onboarding → **👑 Sou o Kaua** → digita o código,
    teu e-mail e cria a senha. Pronto: @kaua_022_ é teu, verificado.
 4. Quem baixar o app cria a própria conta; `@kaua_022_` é reservado
    (ninguém registra) e toda conta nova já te segue — teu número de
    seguidores é real e cresce com as contas de verdade.
 
-Banco antigo migra sozinho: se tu já tinha conta, ela vira fundadora
+Banco antigo migra sozinho: vídeos demo e o `founder-welcome` são expurgados,
+vídeos reais e contas ficam; se tu já tinha conta, ela vira fundadora
 verificada com a mesma senha; contas existentes passam a te seguir.
