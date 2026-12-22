@@ -5,6 +5,7 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 
+process.env.REVO_FOUNDER_CLAIM_CODE = 'codigo-secreto-teste';
 process.env.FLUXO_DB = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'fluxo-')), 'data.json');
 const server = require('./server');
 
@@ -27,10 +28,18 @@ server.listen(0, async () => {
     let r = await call('GET', '/api/health');
     check('health', r.status === 200 && r.json.ok, r);
 
-    r = await call('POST', '/api/auth/register', { username: 'kaua_022_', password: 'senha123', name: 'Kaua' });
-    check('register', r.status === 201 && !!r.json.token, r); token = r.json.token;
-    r = await call('POST', '/api/auth/register', { username: 'kaua_022_', password: 'senha123' });
-    check('register duplicado -> 409', r.status === 409, r);
+    // v12: @kaua_022_ é reservado — ninguém registra, só o dono reivindica
+    r = await call('POST', '/api/auth/register', { username: 'kaua_022_', password: 'senha123', name: 'Impostor' });
+    check('register fundador reservado -> 403', r.status === 403 && /reservado/.test(r.json.error), r);
+    r = await call('POST', '/api/auth/register', { username: '@Kaua_022_', password: 'senha123' });
+    check('register reservado maiúsculo -> 403', r.status === 403, r);
+    r = await call('POST', '/api/auth/claim-founder', { claimCode: 'errado', password: 'senha123' });
+    check('claim código errado -> 403', r.status === 403, r);
+    r = await call('POST', '/api/auth/claim-founder', { claimCode: 'codigo-secreto-teste', password: 'senha123', name: 'Kaua' });
+    check('claim fundador', r.status === 200 && !!r.json.token && r.json.user.founder === true &&
+      r.json.user.verified === true && r.json.user.claimed === true, r); token = r.json.token;
+    r = await call('POST', '/api/auth/claim-founder', { claimCode: 'codigo-secreto-teste', password: 'outrasenha' });
+    check('claim de novo -> 409', r.status === 409, r);
     r = await call('POST', '/api/auth/login', { username: 'kaua_022_', password: 'errada' });
     check('login senha errada -> 401', r.status === 401, r);
     r = await call('POST', '/api/auth/login', { username: 'kaua_022_', password: 'senha123' });
@@ -44,7 +53,9 @@ server.listen(0, async () => {
     check('patch me', r.status === 200 && r.json.user.bio.includes('criador'), r);
 
     r = await call('GET', '/api/feed');
-    check('feed (demo)', r.status === 200 && r.json.videos.length >= 5 && r.json.videos[0].demo === true, r.json.videos && r.json.videos.length);
+    check('feed abre com fundador', r.status === 200 && r.json.videos.length >= 6 &&
+      r.json.videos[0].id === 'founder-welcome' && r.json.videos[0].authorFounder === true &&
+      r.json.founder.username === 'kaua_022_', r.json.videos && r.json.videos[0]);
 
     r = await call('POST', '/api/videos', { caption: 'Meu primeiro vídeo online 🎉', tags: '#fluxo', emoji: '🎬', mood: 'Rir 😂' }, token);
     check('publicar vídeo', r.status === 201 && !!r.json.video.id, r); videoId = r.json.video.id;
@@ -61,14 +72,28 @@ server.listen(0, async () => {
     r = await call('GET', '/api/videos/' + videoId + '/comments');
     check('listar comentários', r.status === 200 && r.json.comments[0].text.includes('top'), r);
 
-    r = await call('POST', '/api/users/kaua_022_/follow', {}, token2);
-    check('seguir', r.status === 200 && r.json.following === true, r);
+    // conta nova já segue o fundador (mais seguido de verdade, sem fingir número)
     r = await call('GET', '/api/users/kaua_022_', undefined, token2);
-    check('perfil + vídeos', r.status === 200 && r.json.user.followers === 1 && r.json.videos.length === 1, r);
+    check('auto-segue fundador + selo', r.status === 200 && r.json.followingByMe === true &&
+      r.json.user.founder === true && /Fundador/.test(r.json.user.badge) &&
+      r.json.user.followers >= 1 && r.json.videos.length >= 1, r);
+    r = await call('POST', '/api/users/kaua_022_/follow', {}, token2);
+    check('deixar de seguir fundador', r.status === 200 && r.json.following === false, r);
+    r = await call('POST', '/api/users/kaua_022_/follow', {}, token2);
+    check('seguir fundador de novo', r.status === 200 && r.json.following === true, r);
+    r = await call('GET', '/api/users/kaua_022_', undefined, token2);
+    check('perfil fundador + vídeos', r.status === 200 && r.json.user.followers >= 1 &&
+      r.json.videos.some((v) => v.id === videoId) &&
+      r.json.videos.every((v) => v.authorFounder === true), r);
     r = await call('GET', '/api/feed?following=1', undefined, token2);
     check('feed seguindo', r.status === 200 && r.json.videos.some((v) => v.id === videoId), r.json.videos.map((v) => v.id));
     r = await call('GET', '/api/search?q=primeiro');
     check('busca', r.status === 200 && r.json.videos.length === 1, r);
+    r = await call('GET', '/api/search?q=kaua');
+    check('busca fundador primeiro c/ selo', r.status === 200 && r.json.users[0].username === 'kaua_022_' &&
+      r.json.users[0].verified === true, r.json.users);
+    r = await call('GET', '/api/search?q=');
+    check('busca vazia fundador no topo', r.status === 200 && r.json.users[0].founder === true, r.json.users);
 
     r = await call('POST', '/api/messages/bia.teste', { text: 'oi bia!' }, token);
     check('enviar mensagem', r.status === 201, r);
@@ -121,6 +146,51 @@ server.listen(0, async () => {
     r = await call('GET', '/api/health');
     check('health v7 auth providers', r.status === 200 && r.json.auth.email === true &&
       r.json.auth.google === false && r.json.auth.facebook === false, r);
+    check('health fundador reivindicado', r.status === 200 && r.json.app === 'REVO' &&
+      r.json.founder.username === '@kaua_022_' && r.json.founder.claimed === true, r.json.founder);
+
+    // v12: catálogo original cheio, várias categorias (demo, sem famoso de verdade)
+    r = await call('GET', '/api/feed?limit=50');
+    check('catálogo cheio 25+ vídeos', r.status === 200 && r.json.videos.length >= 25, r.json.videos.length);
+    check('catálogo categorias', new Set(r.json.videos.map((v) => v.mood)).size >= 5,
+      [...new Set(r.json.videos.map((v) => v.mood))]);
+    // v12: notificações reais (seguir/curtir/comentar/republicar/mensagem/vídeo novo)
+    r = await call('GET', '/api/notifications', undefined, token);
+    check('notificações do fundador', r.status === 200 && r.json.notifications.length >= 3 &&
+      r.json.notifications.some((n) => n.type === 'follow') &&
+      r.json.unread.notifications >= 3, r.json.notifications.map((n) => n.type));
+    r = await call('POST', '/api/notifications/read-all', {}, token);
+    check('marcar notificações lidas', r.status === 200 && r.json.unread.notifications === 0, r);
+    r = await call('GET', '/api/users/kaua_022_/followers');
+    check('quem segue o fundador', r.status === 200 && r.json.users.some((u) => u.username === 'bia.teste'), r.json.users);
+    r = await call('GET', '/api/users/bia.teste/following');
+    check('quem a bia segue (fundador 1º)', r.status === 200 && r.json.users[0].username === 'kaua_022_', r.json.users);
+    // DM: enviar vídeo no chat + não lidas + marcar lida
+    r = await call('POST', '/api/messages/bia.teste', { videoId, text: 'olha esse vídeo 🎬' }, token);
+    check('enviar vídeo no chat', r.status === 201 && r.json.message.videoId === videoId &&
+      r.json.message.video.id === videoId, r);
+    r = await call('POST', '/api/messages/bia.teste', { videoId: 'nao-existe' }, token);
+    check('vídeo inexistente no chat -> 404', r.status === 404, r);
+    r = await call('GET', '/api/conversations', undefined, token2);
+    check('conversa com não lidas', r.status === 200 && r.json.unread.messages >= 1 &&
+      r.json.conversations[0].unread >= 1 && r.json.conversations[0].founder === true, r.json);
+    r = await call('GET', '/api/messages/kaua_022_', undefined, token2);
+    check('chat traz vídeo compartilhado', r.status === 200 &&
+      r.json.messages.some((m) => m.videoId === videoId && m.video), r.json.messages.length);
+    r = await call('POST', '/api/messages/kaua_022_/read', {}, token2);
+    check('marcar chat lido', r.status === 200 && r.json.unread.messages === 0, r);
+    r = await call('GET', '/api/inbox', undefined, token2);
+    check('inbox resumo', r.status === 200 && r.json.unread && Array.isArray(r.json.notifications), r.json.unread);
+    r = await call('GET', '/api/me', undefined, token2);
+    check('me com unread', r.status === 200 && r.json.unread && typeof r.json.unread.messages === 'number', r.json.unread);
+    // vídeo novo de quem segue aparece no feed seguindo + notifica
+    r = await call('POST', '/api/videos', { caption: 'Vídeo novo do fundador 👑', tags: '#revo' }, token);
+    const founderVideo2 = r.json.video.id;
+    r = await call('GET', '/api/feed?following=1', undefined, token2);
+    check('vídeo do fundador no feed seguindo', r.json.videos.some((v) => v.id === founderVideo2), r.json.videos.map((v) => v.id));
+    r = await call('GET', '/api/notifications', undefined, token2);
+    check('notificação vídeo novo', r.json.notifications.some((n) => n.type === 'video' && n.founder === true),
+      r.json.notifications.map((n) => n.type));
 
     r = await call('GET', '/api/nao-existe');
     check('404', r.status === 404, r);

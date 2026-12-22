@@ -1,15 +1,17 @@
-# FLUXO server 🌊 v2 (app v7)
+# REVO server 👑 v3 (app v12)
 
-Backend do app **FLUXO**: conta (usuário, **e-mail**, **Google**, **Facebook**),
-feed, publicar vídeo, curtir, **republicar + quem republicou**, comentar,
-seguir, mensagens e LIVE. **Zero dependências** — só Node ≥ 18.
+Backend do app **REVO**: conta obrigatória (usuário, **e-mail**, **Google**, **Facebook**),
+**conta fundadora oficial @kaua_022_** reservada/verificada, feed cheio de
+catálogo original, publicar, curtir, comentar, **republicar + quem republicou**,
+seguir, **DM com vídeo no chat**, **notificações reais** (seguiu/curtiu/
+comentou/republicou/mensagem/vídeo novo), seguidores e LIVE. **Zero dependências** — só Node ≥ 18.
 
 ## Rodar local
 
 ```bash
 cd fluxo-server
 node server.js          # http://localhost:8787
-node test.js            # teste de fumaça (41 verificações)
+node test.js            # teste de fumaça (61 verificações)
 curl localhost:8787/api/health
 ```
 
@@ -30,7 +32,7 @@ Sem servidor configurado o app continua funcionando 100% offline.
 3. Deploy. A URL pública fica `https://fluxo-server.onrender.com`
    (confere o nome exato no painel).
 4. Testa: abre `https://SUA-URL/api/health` no navegador — tem que voltar
-   `{"ok":true,"app":"FLUXO","version":"2.0.0",...}`.
+   `{"ok":true,"app":"REVO","version":"3.0.0",...}`.
 5. No app FLUXO: **Configurações → Servidor online → URL do servidor**,
    cola a URL, liga **Modo online** e entra/cria conta.
    (Opcional: **Só no Wi-Fi** pra não gastar dados móveis.)
@@ -109,3 +111,21 @@ reais iniciadas pela API.
 
 Veja `.env.example`: `PORT`, `FLUXO_DB`, `FLUXO_CORS`,
 `GOOGLE_CLIENT_ID`, `FACEBOOK_APP_ID`, `FACEBOOK_APP_SECRET`.
+
+
+## Atualizar o servidor que já está no Render (v12)
+
+1. No GitHub `kfelipe12/Revo-serverr`: **Add file → Upload files** e sobe
+   `server.js`, `test.js` e `README.md` novos (sobrescreve) → **Commit changes**.
+   O Render faz deploy sozinho.
+2. No Render → teu serviço → **Environment**: adiciona
+   `REVO_FOUNDER_CLAIM_CODE` com um código secreto que só tu sabe
+   (ex.: uma frase forte). Salva (ele reinicia).
+3. Abre o REVO 12.0 → onboarding → **👑 Sou o Kaua** → digita o código,
+   teu e-mail e cria a senha. Pronto: @kaua_022_ é teu, verificado.
+4. Quem baixar o app cria a própria conta; `@kaua_022_` é reservado
+   (ninguém registra) e toda conta nova já te segue — teu número de
+   seguidores é real e cresce com as contas de verdade.
+
+Banco antigo migra sozinho: se tu já tinha conta, ela vira fundadora
+verificada com a mesma senha; contas existentes passam a te seguir.
