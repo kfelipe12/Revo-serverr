@@ -1,0 +1,23 @@
+# FLUXO server no Render (Blueprint): New > Blueprint > aponta pro repo com esta pasta.
+# Depois do deploy, cola a URL https://<servico>.onrender.com no app:
+# Configuracoes > Servidor online > URL do servidor.
+services:
+  - type: web
+    name: fluxo-server
+    runtime: node
+    plan: free
+    buildCommand: "true"          # zero dependencias: nada pra instalar
+    startCommand: node server.js
+    healthCheckPath: /api/health
+    envVars:
+      - key: FLUXO_DB
+        value: /tmp/fluxo-data.json   # free: some no restart; pago: disco persistente
+      - key: FLUXO_CORS
+        value: "*"
+      # Login social (opcional): preenche no painel do Render, nunca no codigo.
+      - key: GOOGLE_CLIENT_ID
+        sync: false
+      - key: FACEBOOK_APP_ID
+        sync: false
+      - key: FACEBOOK_APP_SECRET
+        sync: false

@@ -1,0 +1,14 @@
+{
+  "description": "FLUXO backend API — auth (e-mail/Google/Facebook), feed, videos, likes, reposts, comments, follows, messages and live. Zero dependencies (Node stdlib only).",
+  "engines": {
+    "node": ">=18"
+  },
+  "main": "server.js",
+  "name": "fluxo-server",
+  "private": true,
+  "scripts": {
+    "start": "node server.js",
+    "test": "node test.js"
+  },
+  "version": "2.0.0"
+}
