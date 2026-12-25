@@ -1,5 +1,5 @@
 'use strict';
-/* Teste v17: sobe o servidor com banco temporário que já contém demo antigo
+/* Teste v18 (inclui v17): sobe o servidor com banco temporário que já contém demo antigo
  * e exercita migração, presença/pessoas reais, upload de vídeo real + Range,
  * publicar, feed da outra conta, seguir/comentar/responder/republicar,
  * DM premium (digitando/reação/lido/resposta/voz) e LIVE premium
@@ -56,10 +56,12 @@ server.listen(0, async () => {
   base = 'http://127.0.0.1:' + server.address().port;
   try {
     let r = await call('GET', '/api/health');
-    check('health v17 + features', r.status === 200 && r.json.ok && r.json.version === '17.0.0' &&
+    check('health v18 + features', r.status === 200 && r.json.ok && r.json.version === '18.0.0' &&
       r.json.features.chatV2 === true && r.json.features.liveV2 === true &&
       r.json.features.realVideoUpload === true && r.json.features.presence === true &&
-      r.json.features.realPeopleOnly === true, r.json);
+      r.json.features.realPeopleOnly === true && r.json.features.videoThumbnail === true &&
+      r.json.features.publishVerify === true && r.json.features.idempotentPublish === true &&
+      r.json.features.backupExport === true && !!r.json.persistence, r.json);
     check('health fundador ainda não reivindicado', r.json.founder.username === '@kaua_022_' &&
       r.json.founder.claimed === false, r.json.founder);
 
@@ -122,9 +124,10 @@ server.listen(0, async () => {
     up = await fetch(base + '/api/uploads/video', { method: 'POST',
       headers: { 'Content-Type': 'video/mp4', Authorization: 'Bearer ' + token }, body: mp4 });
     const upJson = await up.json().catch(() => ({}));
-    check('upload mp4 -> 201 {id,mediaUrl,size,contentType}', up.status === 201 && !!upJson.id &&
+    check('upload mp4 -> 201 {id,mediaUrl,size,contentType,sha256,verified}', up.status === 201 && !!upJson.id &&
       /^\/media\/[A-Za-z0-9._-]+\.mp4$/.test(upJson.mediaUrl) && upJson.size === mp4.length &&
-      upJson.contentType === 'video/mp4', upJson);
+      upJson.contentType === 'video/mp4' && /^[a-f0-9]{64}$/.test(upJson.sha256) &&
+      upJson.verified === true, upJson);
     mediaUrl = upJson.mediaUrl;
     check('arquivo salvo em REVO_UPLOAD_DIR',
       fs.existsSync(path.join(process.env.REVO_UPLOAD_DIR, path.basename(mediaUrl))), mediaUrl);
@@ -338,6 +341,76 @@ server.listen(0, async () => {
       r.json.lives[0].viewers === 1 && r.json.lives[0].peakViewers === 2, r.json.lives);
     r = await call('POST', '/api/live/' + liveId + '/end', {}, token);
     check('encerrar live', r.status === 200, r);
+
+    // --- v18: capa real + publicação idempotente + verificação + backup ---
+    const jpg = Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe0]), Buffer.alloc(200, 3),
+      Buffer.from([0xff, 0xd9])]);
+    up = await fetch(base + '/api/uploads/thumbnail', { method: 'POST',
+      headers: { 'Content-Type': 'image/jpeg' }, body: jpg });
+    check('capa sem auth -> 401', up.status === 401, up.status);
+    up = await fetch(base + '/api/uploads/thumbnail', { method: 'POST',
+      headers: { 'Content-Type': 'text/plain', Authorization: 'Bearer ' + token }, body: 'oi' });
+    check('capa tipo errado -> 415', up.status === 415, up.status);
+    up = await fetch(base + '/api/uploads/thumbnail', { method: 'POST',
+      headers: { 'Content-Type': 'image/jpeg', Authorization: 'Bearer ' + token }, body: jpg });
+    const thumbJson = await up.json().catch(() => ({}));
+    check('upload capa jpg -> 201 verificado', up.status === 201 &&
+      /^\/media\/[A-Za-z0-9._-]+\.jpg$/.test(thumbJson.mediaUrl) &&
+      thumbJson.size === jpg.length && thumbJson.verified === true &&
+      thumbJson.kind === 'thumbnail', thumbJson);
+    mr = await fetch(base + thumbJson.mediaUrl);
+    check('capa servida como image/jpeg', mr.status === 200 &&
+      (mr.headers.get('content-type') || '').includes('image/jpeg'), mr.status);
+
+    const mp4b = Buffer.concat([Buffer.from([0, 0, 0, 24]), Buffer.from('ftypisom'), Buffer.alloc(96, 9)]);
+    up = await fetch(base + '/api/uploads/video', { method: 'POST',
+      headers: { 'Content-Type': 'video/mp4', Authorization: 'Bearer ' + token }, body: mp4b });
+    const upB = await up.json().catch(() => ({}));
+    const pubBody = { caption: 'Vídeo com capa real 🖼️', tags: '#revo', mediaUrl: upB.mediaUrl,
+      thumbUrl: thumbJson.mediaUrl, clientUploadId: 'teste-idempotente-1', sha256: upB.sha256 };
+    r = await call('POST', '/api/videos', pubBody, token);
+    check('publicar com capa + verificação', r.status === 201 &&
+      r.json.video.thumbUrl === thumbJson.mediaUrl && r.json.video.mediaExists === true &&
+      r.json.verification.saved === true && r.json.verification.mediaExists === true &&
+      r.json.verification.mediaSize === mp4b.length && r.json.verification.thumbExists === true, r);
+    const video2Id = r.json.video.id;
+    r = await call('POST', '/api/videos', pubBody, token);
+    check('retry mesma clientUploadId não duplica', r.status === 200 && r.json.duplicate === true &&
+      r.json.video.id === video2Id, r);
+    r = await call('GET', '/api/feed?limit=50', undefined, token2);
+    check('feed: capa real + mediaExists, sem duplicar', r.status === 200 &&
+      r.json.videos.filter((v) => v.id === video2Id).length === 1 &&
+      r.json.videos.find((v) => v.id === video2Id).thumbUrl === thumbJson.mediaUrl, r.json.videos);
+    r = await call('GET', '/api/videos/' + video2Id, undefined, token2);
+    check('verificação pós-publicação GET vídeo', r.status === 200 &&
+      r.json.verification.saved === true && r.json.verification.mediaExists === true &&
+      r.json.verification.thumbExists === true, r);
+    r = await call('GET', '/api/my/videos', undefined, token);
+    check('meus vídeos lista os 2 reais', r.status === 200 && r.json.videos.length === 2 &&
+      r.json.videos.every((v) => v.mediaUrl), r.json.videos);
+    r = await call('POST', '/api/videos',
+      { caption: 'arquivo sumiu', mediaUrl: '/media/nao-existe-123.mp4' }, token);
+    check('publicar com arquivo sumido -> 409 honesto', r.status === 409 &&
+      /não está mais no servidor/.test(r.json.error), r);
+    check('backup .bak existe ao lado do banco',
+      fs.existsSync(process.env.FLUXO_DB + '.bak'), process.env.FLUXO_DB + '.bak');
+    r = await call('GET', '/api/admin/backup', undefined, token2);
+    check('backup por não-fundador -> 403', r.status === 403, r);
+    r = await call('GET', '/api/admin/backup', undefined, token);
+    check('fundador exporta backup sem tokens', r.status === 200 && r.json.ok === true &&
+      !!r.json.backup.users.kaua_022_ && Array.isArray(r.json.backup.videos) &&
+      !('tokens' in r.json.backup), r.json && Object.keys(r.json.backup || {}));
+    const backupExportado = r.json.backup;
+    r = await call('POST', '/api/admin/restore', { backup: { lixo: true } }, token);
+    check('restaurar backup inválido -> 400', r.status === 400, r);
+    r = await call('POST', '/api/admin/restore', { backup: backupExportado }, token2);
+    check('restaurar por não-fundador -> 403', r.status === 403, r);
+    r = await call('POST', '/api/admin/restore', { backup: backupExportado }, token);
+    check('fundador restaura backup', r.status === 200 && r.json.restored === true &&
+      r.json.videos >= 2, r);
+    r = await call('GET', '/api/feed?limit=50', undefined, token);
+    check('feed continua após restore', r.status === 200 &&
+      r.json.videos.some((v) => v.id === video2Id), r.json.videos.map((v) => v.id));
 
     // e-mail + OAuth honesto (preservado)
     r = await call('POST', '/api/auth/register', { email: 'kaua@exemplo.com', password: 'senha789', name: 'Kaua Email' });

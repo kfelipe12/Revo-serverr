@@ -19,6 +19,16 @@
  * (readAt), responder (replyTo), mensagem de voz/vídeo com upload de
  * áudio; LIVE com espectadores únicos/pico, ranking de presentes,
  * reações, mensagem fixada, modo lento e título (controles do dono).
+ *
+ * v18 vídeo real confiável (retrocompatível): capa/thumbnail real do
+ * vídeo (upload de imagem), publicação idempotente (clientUploadId —
+ * retry não duplica), verificação pós-publicação (GET /api/videos/:id
+ * confirma registro + arquivo presente), sha256/tamanho no upload,
+ * backup local .bak com restauração automática se o JSON principal
+ * corromper/sumir e exportar/restaurar backup só pro fundador.
+ * LIMITE HONESTO: em host grátis com disco efêmero (Render free) o
+ * .bak mora no mesmo disco e some junto num restart; persistência de
+ * verdade pede disco persistente/banco/storage externo.
  */
 const http = require('http');
 const fs = require('fs');
@@ -35,12 +45,17 @@ const UPLOAD_DIR = process.env.REVO_UPLOAD_DIR || path.join(path.dirname(DB_FILE
 const UPLOAD_TYPES = { 'video/mp4': '.mp4', 'video/webm': '.webm',
   'video/quicktime': '.mov', 'video/x-m4v': '.m4v' };
 const MAX_AUDIO_UPLOAD = 10 * 1024 * 1024;
+const MAX_THUMB_UPLOAD = 2 * 1024 * 1024;
+const THUMB_UPLOAD_TYPES = { 'image/jpeg': '.jpg', 'image/png': '.png', 'image/webp': '.webp' };
+const DB_BACKUP = process.env.FLUXO_DB_BACKUP || (DB_FILE + '.bak');
+let restoredFromBackup = false;
 const AUDIO_UPLOAD_TYPES = { 'audio/mp4': '.m4a', 'audio/x-m4a': '.m4a', 'audio/m4a': '.m4a',
   'audio/mpeg': '.mp3', 'audio/mp3': '.mp3', 'audio/ogg': '.ogg',
   'audio/wav': '.wav', 'audio/x-wav': '.wav', 'audio/wave': '.wav', 'audio/webm': '.webm' };
 const MEDIA_TYPES = { '.mp4': 'video/mp4', '.webm': 'video/webm',
   '.mov': 'video/quicktime', '.m4v': 'video/x-m4v',
-  '.m4a': 'audio/mp4', '.mp3': 'audio/mpeg', '.ogg': 'audio/ogg', '.wav': 'audio/wav' };
+  '.m4a': 'audio/mp4', '.mp3': 'audio/mpeg', '.ogg': 'audio/ogg', '.wav': 'audio/wav',
+  '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.png': 'image/png', '.webp': 'image/webp' };
 const REACTION_EMOJIS = ['❤️', '😂', '🔥', '👏', '😮'];
 const GOOGLE_CLIENT_ID = process.env.GOOGLE_CLIENT_ID || '';
 const FACEBOOK_APP_ID = process.env.FACEBOOK_APP_ID || '';
@@ -76,7 +91,12 @@ function seed() {
 }
 let db;
 try { db = JSON.parse(fs.readFileSync(DB_FILE, 'utf8')); }
-catch (e) { db = seed(); save(); }
+catch (e) {
+  // v18: JSON principal sumiu/corrompeu -> tenta o backup local antes de zerar
+  try { db = JSON.parse(fs.readFileSync(DB_BACKUP, 'utf8')); restoredFromBackup = true;
+    console.error('banco restaurado do backup local:', DB_BACKUP); }
+  catch (e2) { db = seed(); }
+}
 // migração v7: bancos antigos ganham reposts/email/providers sem perder dados
 db.users = db.users || {}; db.tokens = db.tokens || {}; db.videos = db.videos || [];
 db.follows = db.follows || {}; db.messages = db.messages || []; db.lives = db.lives || {};
@@ -118,7 +138,17 @@ function save() {
     const tmp = DB_FILE + '.tmp';
     fs.writeFileSync(tmp, JSON.stringify(db));
     fs.renameSync(tmp, DB_FILE);
+    // v18: cópia de segurança ao lado (mesmo disco — protege de corrupção,
+    // não de restart em host com disco efêmero)
+    try { fs.copyFileSync(DB_FILE, DB_BACKUP); } catch (e) {}
   } catch (e) { console.error('save falhou:', e.message); }
+}
+function mediaInfo(mediaUrl) {
+  const m = /^\/media\/([A-Za-z0-9][A-Za-z0-9._-]*)$/.exec(String(mediaUrl || ''));
+  if (!m) return { local: false, exists: null, size: null };
+  try { const st = fs.statSync(path.join(UPLOAD_DIR, m[1]));
+    return { local: true, exists: st.isFile(), size: st.isFile() ? st.size : null }; }
+  catch (e) { return { local: true, exists: false, size: null }; }
 }
 
 // ---------- helpers ----------
@@ -160,6 +190,8 @@ function publicVideo(v, me) {
   return {
     id: v.id, username: v.username, name: v.name, caption: v.caption, tags: v.tags,
     song: v.song, emoji: v.emoji, mood: v.mood, mediaUrl: v.mediaUrl, duration: v.duration,
+    thumbUrl: v.thumbUrl || '', mediaSize: v.mediaSize || null,
+    mediaExists: mediaInfo(v.mediaUrl).exists,
     likes: v.likes.length, comments: v.comments.length, shares: v.shares, demo: !!v.demo,
     reposts: (v.reposts || []).length,
     repostedBy: (v.reposts || []).map((u) => ({ username: '@' + u, name: (db.users[u] && db.users[u].name) || u,
@@ -318,10 +350,11 @@ function send(res, code, obj) {
   });
   res.end(body);
 }
-function readBody(req) {
+function readBody(req, maxBody) {
+  const limit = maxBody || MAX_BODY;
   return new Promise((resolve) => {
     let data = '', tooBig = false;
-    req.on('data', (ch) => { data += ch; if (data.length > MAX_BODY) tooBig = true; });
+    req.on('data', (ch) => { data += ch; if (data.length > limit) tooBig = true; });
     req.on('end', () => {
       if (tooBig) return resolve(null);
       if (!data) return resolve({});
@@ -335,22 +368,26 @@ function readBody(req) {
 // ---------- upload de vídeo real + mídia com Range ----------
 function handleUpload(req, res, kind) {
   const isAudio = kind === 'audio';
-  const types = isAudio ? AUDIO_UPLOAD_TYPES : UPLOAD_TYPES;
-  const max = isAudio ? MAX_AUDIO_UPLOAD : MAX_UPLOAD;
-  const label = isAudio ? 'áudio' : 'vídeo';
+  const isThumb = kind === 'thumbnail';
+  const types = isThumb ? THUMB_UPLOAD_TYPES : (isAudio ? AUDIO_UPLOAD_TYPES : UPLOAD_TYPES);
+  const max = isThumb ? MAX_THUMB_UPLOAD : (isAudio ? MAX_AUDIO_UPLOAD : MAX_UPLOAD);
+  const label = isThumb ? 'capa' : (isAudio ? 'áudio' : 'vídeo');
   const me = authUser(req);
   if (!me) { req.resume(); return send(res, 401, { error: 'precisa entrar na conta pra enviar ' + label }); }
   const contentType = String(req.headers['content-type'] || '').split(';')[0].trim().toLowerCase();
   const ext = types[contentType];
-  if (!ext) { req.resume(); return send(res, 415, { error: isAudio
-    ? 'tipo de áudio não aceito (use M4A, MP3, OGG, WAV ou WebM)'
-    : 'tipo de vídeo não aceito (use MP4, WebM, MOV ou M4V)' }); }
+  if (!ext) { req.resume(); return send(res, 415, { error: isThumb
+    ? 'tipo de capa não aceito (use JPG, PNG ou WebP)'
+    : (isAudio
+      ? 'tipo de áudio não aceito (use M4A, MP3, OGG, WAV ou WebM)'
+      : 'tipo de vídeo não aceito (use MP4, WebM, MOV ou M4V)') }); }
   const declared = parseInt(req.headers['content-length'] || '0', 10);
   if (declared > max) { req.resume(); return send(res, 413,
     { error: label + ' grande demais (máximo ' + Math.round(max / 1048576) + ' MB)' }); }
   const uploadId = 'up' + crypto.randomBytes(12).toString('hex');
   const file = uploadId + ext;
   let size = 0, failed = false;
+  const hash = crypto.createHash('sha256');
   try { fs.mkdirSync(UPLOAD_DIR, { recursive: true }); }
   catch (e) { req.resume(); return send(res, 500, { error: 'não consegui preparar o armazenamento de mídia' }); }
   const out = fs.createWriteStream(path.join(UPLOAD_DIR, file));
@@ -358,7 +395,7 @@ function handleUpload(req, res, kind) {
     try { out.destroy(); } catch (_) {}
     fs.unlink(path.join(UPLOAD_DIR, file), () => {});
     if (!res.headersSent) send(res, code, { error: msg }); };
-  req.on('data', (ch) => { size += ch.length;
+  req.on('data', (ch) => { size += ch.length; hash.update(ch);
     if (size > max) { req.unpipe(out); req.resume(); fail(413,
       label + ' grande demais (máximo ' + Math.round(max / 1048576) + ' MB)'); } });
   req.on('error', () => fail(400, 'upload interrompido'));
@@ -366,8 +403,11 @@ function handleUpload(req, res, kind) {
   out.on('finish', () => { if (failed) return;
     if (!size) return fail(400, 'arquivo de ' + label + ' vazio');
     me.lastSeen = now(); save();
+    // v18: confirma no disco antes de responder — cliente pode conferir
+    const info = mediaInfo('/media/' + file);
     send(res, 201, { id: uploadId, mediaUrl: '/media/' + file, size, contentType,
-      kind: isAudio ? 'audio' : 'video' }); });
+      sha256: hash.digest('hex'), verified: info.exists === true && info.size === size,
+      kind: isThumb ? 'thumbnail' : (isAudio ? 'audio' : 'video') }); });
   req.pipe(out);
 }
 function handleMedia(req, res, file) {
@@ -416,12 +456,16 @@ async function route(req, res) {
     return handleMedia(req, res, seg[1]);
   if (p === '/api/uploads/video' && method === 'POST') return handleUpload(req, res, 'video');
   if (p === '/api/uploads/audio' && method === 'POST') return handleUpload(req, res, 'audio');
+  if (p === '/api/uploads/thumbnail' && method === 'POST') return handleUpload(req, res, 'thumbnail');
   if (rateLimited(req.socket.remoteAddress || '?')) return send(res, 429, { error: 'muitas requisições, espera um pouco' });
 
   if (p === '/' || p === '/api/health')
-    return send(res, 200, { ok: true, app: 'REVO', version: '17.0.0', videos: realVideos().length,
+    return send(res, 200, { ok: true, app: 'REVO', version: '18.0.0', videos: realVideos().length,
       users: Object.values(db.users).filter(isRealAccount).length, uptimeMs: now() - STARTED_AT, time: now(),
-      features: { chatV2: true, liveV2: true, realVideoUpload: true, presence: true, realPeopleOnly: true },
+      features: { chatV2: true, liveV2: true, realVideoUpload: true, presence: true, realPeopleOnly: true,
+        videoThumbnail: true, publishVerify: true, idempotentPublish: true, backupExport: true },
+      persistence: { mode: 'json+backup-local', restoredFromBackup,
+        warning: 'host grátis com disco efêmero pode apagar banco e uploads em restart' },
       founder: { username: '@' + FOUNDER_USERNAME, claimed: !!(db.users[FOUNDER_USERNAME] || {}).claimed },
       auth: { email: true, google: !!GOOGLE_CLIENT_ID, facebook: !!(FACEBOOK_APP_ID && FACEBOOK_APP_SECRET) } });
 
@@ -445,11 +489,39 @@ async function route(req, res) {
     res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
     return res.end(html);
   }
-  const body = (method === 'GET' || method === 'DELETE') ? {} : await readBody(req);
+  const body = (method === 'GET' || method === 'DELETE') ? {} : await readBody(req, p === '/api/admin/restore' ? 8 * 1024 * 1024 : MAX_BODY);
   if (body === null) return send(res, 400, { error: 'JSON inválido ou corpo grande demais' });
   const me = authUser(req);
   if (me) me.lastSeen = now(); // qualquer pedido autenticado conta como presença
   const needAuth = () => { if (!me) { send(res, 401, { error: 'precisa entrar na conta' }); return true; } return false; };
+
+  // --- v18: backup (só fundador reivindicado) ---
+  if (p === '/api/admin/backup' && method === 'GET') {
+    if (needAuth()) return;
+    if (me.username !== FOUNDER_USERNAME || !me.claimed)
+      return send(res, 403, { error: 'só o fundador reivindicado exporta backup' });
+    const { tokens, ...rest } = db; // tokens de sessão não vão no backup
+    return send(res, 200, { ok: true, app: 'REVO', version: '18.0.0',
+      exportedAt: now(), backup: rest,
+      note: 'guarda este arquivo: ele restaura contas/vídeos/mensagens se o servidor grátis apagar tudo (arquivos de vídeo em /media não vão dentro)' });
+  }
+  if (p === '/api/admin/restore' && method === 'POST') {
+    if (needAuth()) return;
+    if (me.username !== FOUNDER_USERNAME || !me.claimed)
+      return send(res, 403, { error: 'só o fundador reivindicado restaura backup' });
+    const incoming = body.backup || body;
+    if (!incoming || typeof incoming !== 'object' || !incoming.users || !Array.isArray(incoming.videos))
+      return send(res, 400, { error: 'backup inválido (precisa de users e videos)' });
+    const keepTokens = db.tokens;
+    db = { users: incoming.users, tokens: keepTokens, videos: incoming.videos,
+      follows: incoming.follows || {}, messages: incoming.messages || [],
+      notifications: incoming.notifications || [], lives: incoming.lives || {} };
+    if (!db.users[FOUNDER_USERNAME]) db.users[FOUNDER_USERNAME] = founderUser();
+    db.videos = db.videos.filter((v) => !v.demo && v.id !== 'founder-welcome');
+    save();
+    return send(res, 200, { ok: true, restored: true, videos: realVideos().length,
+      users: Object.values(db.users).filter(isRealAccount).length });
+  }
 
   // --- auth ---
   if (p === '/api/auth/register' && method === 'POST') {
@@ -596,11 +668,30 @@ async function route(req, res) {
     if (!caption) return send(res, 400, { error: 'legenda vazia' });
     const mediaUrl = String(body.mediaUrl || '').trim().slice(0, 500);
     if (!mediaUrl) return send(res, 400, { error: 'envia o arquivo do vídeo primeiro (POST /api/uploads/video) e publica com o mediaUrl' });
+    if (!(/^\/media\/[A-Za-z0-9][A-Za-z0-9._-]*$/.test(mediaUrl) || mediaUrl.startsWith('https://')))
+      return send(res, 400, { error: 'mediaUrl inválido (use /media/... do upload ou uma URL https)' });
+    const minfo = mediaInfo(mediaUrl);
+    if (minfo.local && !minfo.exists)
+      return send(res, 409, { error: 'o arquivo do vídeo não está mais no servidor (pode ter reiniciado e apagado) — envia o vídeo de novo' });
+    let thumbUrl = String(body.thumbUrl || '').trim().slice(0, 500);
+    if (thumbUrl && !(/^\/media\/[A-Za-z0-9][A-Za-z0-9._-]*$/.test(thumbUrl) || thumbUrl.startsWith('https://')))
+      thumbUrl = '';
+    if (thumbUrl && mediaInfo(thumbUrl).local && !mediaInfo(thumbUrl).exists) thumbUrl = '';
+    const clientUploadId = String(body.clientUploadId || '').trim().slice(0, 80);
+    if (clientUploadId) { // v18: retry da publicação não duplica o vídeo
+      const dup = db.videos.find((x) => x.clientUploadId === clientUploadId &&
+        cleanUser(x.username) === me.username);
+      if (dup) return send(res, 200, { video: publicVideo(dup, me.username), duplicate: true,
+        verification: { saved: true, mediaExists: mediaInfo(dup.mediaUrl).exists,
+          mediaSize: mediaInfo(dup.mediaUrl).size } });
+    }
     const v = {
       id: id('v'), username: '@' + me.username, name: me.name, caption,
       tags: String(body.tags || '#revo').slice(0, 200), song: String(body.song || 'som original').slice(0, 120),
       emoji: String(body.emoji || '🎬').slice(0, 8), mood: String(body.mood || 'Tudo').slice(0, 40),
       mediaUrl, // /media/<arquivo> do upload real (ou URL externa do arquivo)
+      thumbUrl, clientUploadId, mediaSize: minfo.size,
+      sha256: String(body.sha256 || '').slice(0, 64),
       duration: Math.min(600, Math.max(1, parseInt(body.duration, 10) || 15)),
       likes: [], comments: [], shares: 0, reposts: [], demo: false, createdAt: now(),
     };
@@ -609,13 +700,25 @@ async function route(req, res) {
       if ((db.follows[u] || []).includes(me.username))
         notify(u, 'video', me.username, v.id, 'postou um vídeo novo');
     save();
-    return send(res, 201, { video: publicVideo(v, me.username) });
+    return send(res, 201, { video: publicVideo(v, me.username),
+      verification: { saved: true, mediaExists: mediaInfo(v.mediaUrl).exists,
+        mediaSize: mediaInfo(v.mediaUrl).size,
+        thumbExists: v.thumbUrl ? mediaInfo(v.thumbUrl).exists : null } });
+  }
+  if (p === '/api/my/videos' && method === 'GET') {
+    if (needAuth()) return;
+    const mine = realVideos().filter((v) => cleanUser(v.username) === me.username)
+      .sort((a, b) => b.createdAt - a.createdAt);
+    return send(res, 200, { videos: mine.map((v) => publicVideo(v, me.username)) });
   }
   if (seg[0] === 'api' && seg[1] === 'videos' && seg[2]) {
     const v = db.videos.find((x) => x.id === seg[2]);
     if (!v || (!isRealVideo(v) && !(seg.length === 3 && method === 'DELETE')))
       return send(res, 404, { error: 'vídeo não encontrado' });
-    if (seg.length === 3 && method === 'GET') return send(res, 200, { video: publicVideo(v, me && me.username) });
+    if (seg.length === 3 && method === 'GET') return send(res, 200, { video: publicVideo(v, me && me.username),
+      verification: { saved: true, mediaExists: mediaInfo(v.mediaUrl).exists,
+        mediaSize: mediaInfo(v.mediaUrl).size,
+        thumbExists: v.thumbUrl ? mediaInfo(v.thumbUrl).exists : null } });
     if (seg.length === 3 && method === 'DELETE') {
       if (needAuth()) return;
       if (cleanUser(v.username) !== me.username) return send(res, 403, { error: 'só o dono apaga' });

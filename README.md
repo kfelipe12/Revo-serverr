@@ -1,4 +1,4 @@
-# REVO server 👑 v17.0.0
+# REVO server 👑 v18.0.0
 
 Backend do app **REVO**: conta obrigatória (usuário, **e-mail**, **Google**, **Facebook**),
 **conta fundadora oficial @kaua_022_** reservada/verificada, **upload de vídeo
@@ -17,12 +17,37 @@ vídeos `demo` e o antigo `founder-welcome` de bancos existentes. Feed, busca e
 perfil só mostram vídeos reais enviados (`mediaUrl` não vazio, autor com conta
 real). Feed vazio é vazio de verdade — o app mostra estado vazio honesto.
 
+🎬 **Vídeo real confiável (v18):**
+- `POST /api/uploads/thumbnail` (auth, JPG/PNG/WebP até 2 MB): capa REAL do
+  vídeo (frame capturado no app/PWA), servida em `/media/...` e devolvida no
+  feed/perfil como `thumbUrl` — grade e feed mostram a capa, não gradiente.
+- Upload responde `sha256` + `verified` (arquivo conferido no disco).
+- Publicar é **idempotente** com `clientUploadId`: retry do app não duplica.
+- Publicar com arquivo que sumiu do servidor → **409 honesto** (app avisa e
+  reenvia), em vez de vídeo fantasma no feed.
+- `GET /api/videos/:id` e a resposta de publicar trazem `verification`
+  (`saved`, `mediaExists`, `mediaSize`, `thumbExists`) pro app confirmar
+  pós-publicação. `GET /api/my/videos` lista os vídeos do dono.
+- Feed traz `mediaExists`: se o host apagou o arquivo, o app mostra aviso
+  honesto em vez de fingir que toca.
+
+💾 **Backup/persistência (v18, dentro do grátis):** cada `save()` grava o
+JSON de forma atômica + cópia `FLUXO_DB.bak` ao lado; se o principal sumir/
+corromper, o servidor restaura do `.bak` sozinho (`restoredFromBackup` no
+health). Fundador reivindicado pode `GET /api/admin/backup` (exporta contas/
+vídeos/mensagens, sem tokens de sessão) e `POST /api/admin/restore` pra
+restaurar. **Limite honesto:** no Render free o disco é efêmero — banco,
+`.bak` e uploads somem juntos num restart. Persistência de verdade pede
+disco persistente (pago) ou banco/storage externo; o código já está pronto
+pra apontar `FLUXO_DB`/`REVO_UPLOAD_DIR` pra um disco persistente sem mudar
+rota nenhuma.
+
 ## Rodar local
 
 ```bash
 cd fluxo-server
 node server.js          # http://localhost:8787
-node test.js            # teste v17 (91 verificações)
+node test.js            # teste v18 (108 verificações)
 curl localhost:8787/api/health
 ```
 
@@ -43,7 +68,7 @@ Sem servidor configurado o app continua funcionando 100% offline.
 3. Deploy. A URL pública fica `https://fluxo-server.onrender.com`
    (confere o nome exato no painel).
 4. Testa: abre `https://SUA-URL/api/health` no navegador — tem que voltar
-   `{"ok":true,"app":"REVO","version":"17.0.0","features":{"chatV2":true,"liveV2":true,"realVideoUpload":true,"presence":true,"realPeopleOnly":true},...}`.
+   `{"ok":true,"app":"REVO","version":"18.0.0","features":{"chatV2":true,"liveV2":true,"realVideoUpload":true,"presence":true,"realPeopleOnly":true,"videoThumbnail":true,"publishVerify":true,"idempotentPublish":true,"backupExport":true},...}`.
 5. No app FLUXO: **Configurações → Servidor online → URL do servidor**,
    cola a URL, liga **Modo online** e entra/cria conta.
    (Opcional: **Só no Wi-Fi** pra não gastar dados móveis.)
@@ -156,7 +181,7 @@ reservar esse e-mail no cadastro), `GOOGLE_CLIENT_ID`, `FACEBOOK_APP_ID`,
 `FACEBOOK_APP_SECRET`.
 
 
-## Atualizar o servidor que já está no Render (v17)
+## Atualizar o servidor que já está no Render (v18)
 
 1. No GitHub `kfelipe12/Revo-serverr`: **Add file → Upload files** e sobe
    `server.js`, `test.js` e `README.md` novos (sobrescreve) → **Commit changes**.
