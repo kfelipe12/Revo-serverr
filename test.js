@@ -1,5 +1,5 @@
 'use strict';
-/* Teste v18 (inclui v17): sobe o servidor com banco temporário que já contém demo antigo
+/* Teste v19 (inclui v18+v17): sobe o servidor com banco temporário que já contém demo antigo
  * e exercita migração, presença/pessoas reais, upload de vídeo real + Range,
  * publicar, feed da outra conta, seguir/comentar/responder/republicar,
  * DM premium (digitando/reação/lido/resposta/voz) e LIVE premium
@@ -56,7 +56,7 @@ server.listen(0, async () => {
   base = 'http://127.0.0.1:' + server.address().port;
   try {
     let r = await call('GET', '/api/health');
-    check('health v18 + features', r.status === 200 && r.json.ok && r.json.version === '18.0.0' &&
+    check('health v19 + features', r.status === 200 && r.json.ok && r.json.version === '19.0.0' &&
       r.json.features.chatV2 === true && r.json.features.liveV2 === true &&
       r.json.features.realVideoUpload === true && r.json.features.presence === true &&
       r.json.features.realPeopleOnly === true && r.json.features.videoThumbnail === true &&

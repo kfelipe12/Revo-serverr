@@ -460,7 +460,7 @@ async function route(req, res) {
   if (rateLimited(req.socket.remoteAddress || '?')) return send(res, 429, { error: 'muitas requisições, espera um pouco' });
 
   if (p === '/' || p === '/api/health')
-    return send(res, 200, { ok: true, app: 'REVO', version: '18.0.0', videos: realVideos().length,
+    return send(res, 200, { ok: true, app: 'REVO', version: '19.0.0', videos: realVideos().length,
       users: Object.values(db.users).filter(isRealAccount).length, uptimeMs: now() - STARTED_AT, time: now(),
       features: { chatV2: true, liveV2: true, realVideoUpload: true, presence: true, realPeopleOnly: true,
         videoThumbnail: true, publishVerify: true, idempotentPublish: true, backupExport: true },
@@ -501,7 +501,7 @@ async function route(req, res) {
     if (me.username !== FOUNDER_USERNAME || !me.claimed)
       return send(res, 403, { error: 'só o fundador reivindicado exporta backup' });
     const { tokens, ...rest } = db; // tokens de sessão não vão no backup
-    return send(res, 200, { ok: true, app: 'REVO', version: '18.0.0',
+    return send(res, 200, { ok: true, app: 'REVO', version: '19.0.0',
       exportedAt: now(), backup: rest,
       note: 'guarda este arquivo: ele restaura contas/vídeos/mensagens se o servidor grátis apagar tudo (arquivos de vídeo em /media não vão dentro)' });
   }
