@@ -1,15 +1,19 @@
 'use strict';
-/* Teste v19 (inclui v18+v17): sobe o servidor com banco temporário que já contém demo antigo
+/* Teste v20 (inclui v19/v18/v17): sobe o servidor com banco temporário que já contém demo antigo
  * e exercita migração, presença/pessoas reais, upload de vídeo real + Range,
  * publicar, feed da outra conta, seguir/comentar/responder/republicar,
- * DM premium (digitando/reação/lido/resposta/voz) e LIVE premium
- * (espectadores/pico/ranking/reação/fixar/modo lento). */
+ * DM premium (digitando/reação/lido/resposta/voz), LIVE premium
+ * (espectadores/pico/ranking/reação/fixar/modo lento) e o v20: hashtags/
+ * menções, abas do feed, hashtags em alta, sugestões, perfil com curtidos
+ * privados, curtida em comentário, rascunhos e link /v/:id com OG. */
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
+const crypto = require('crypto');
 
-const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'revo17-'));
+const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'revo20-'));
 process.env.REVO_FOUNDER_CLAIM_CODE = 'codigo-secreto-teste';
+process.env.REVO_PUBLIC_URL = 'https://revo.exemplo.com/';
 process.env.FLUXO_DB = path.join(tmp, 'data.json');
 process.env.REVO_UPLOAD_DIR = path.join(tmp, 'data', 'uploads');
 // Banco "antigo" (pré-v16): demo + founder-welcome + 1 vídeo real antigo.
@@ -18,7 +22,8 @@ fs.writeFileSync(process.env.FLUXO_DB, JSON.stringify({
     kaua_022_: { username: 'kaua_022_', email: '', providers: {}, name: 'Kaua', bio: '',
       salt: '', passHash: '', founder: true, verified: true, official: true, claimed: false, createdAt: 1 },
     antiga: { username: 'antiga', email: 'antiga@exemplo.com', providers: {}, name: 'Antiga',
-      bio: '', salt: 'x', passHash: 'hash-antigo', createdAt: 2 },
+      bio: '', salt: 'sal-antiga',
+      passHash: crypto.scryptSync('senha-antiga', 'sal-antiga', 64).toString('hex'), createdAt: 2 },
   },
   tokens: {},
   videos: [
@@ -33,14 +38,23 @@ fs.writeFileSync(process.env.FLUXO_DB, JSON.stringify({
       comments: [], shares: 0, reposts: [], demo: false, createdAt: 5 },
     { id: 'real-antigo', username: '@antiga', name: 'Antiga', caption: 'vídeo real antigo',
       tags: '#revo', song: '', emoji: '🎬', mood: 'Tudo', mediaUrl: '/media/antigo.mp4',
-      duration: 15, likes: [], comments: [], shares: 0, reposts: [], demo: false, createdAt: 6 },
+      duration: 15, likes: [], shares: 0, reposts: [], demo: false, createdAt: 6,
+      // comentário legado v19: likes é número (vira likeBase na migração v20)
+      comments: [{ id: 'c-antigo', username: '@antiga', name: 'Antiga',
+        text: 'comentário antigo', replyTo: '', likes: 7, createdAt: 6 }] },
   ],
   follows: { antiga: ['kaua_022_'] }, messages: [], notifications: [], lives: {},
+  // 50 rascunhos da antiga: testa o limite por usuário sem 50 requests
+  drafts: Array.from({ length: 50 }, (_, i) => ({ id: 'draft-antigo-' + i,
+    username: 'antiga', caption: 'rascunho antigo ' + i, tags: '', hashtags: [],
+    mentions: [], mediaUrl: '', thumbUrl: '', coverTimeSec: 0, duration: 0,
+    mood: 'Tudo', song: '', createdAt: 10 + i, updatedAt: 10 + i })),
 }));
 const server = require('./server');
 
-let base, token, token2, token3, videoId, liveId, mediaUrl, dmId, liveChatId, fails = 0;
+let base, token, token2, token3, videoId, liveId, mediaUrl, dmId, liveChatId, fails = 0, total = 0;
 function check(name, cond, extra) {
+  total++;
   console.log((cond ? 'OK  ' : 'FAIL') + ' ' + name + (cond ? '' : '  ' + JSON.stringify(extra || '')));
   if (!cond) fails++;
 }
@@ -56,12 +70,16 @@ server.listen(0, async () => {
   base = 'http://127.0.0.1:' + server.address().port;
   try {
     let r = await call('GET', '/api/health');
-    check('health v19 + features', r.status === 200 && r.json.ok && r.json.version === '19.0.0' &&
+    check('health v20 + features', r.status === 200 && r.json.ok && r.json.version === '20.0.0' &&
       r.json.features.chatV2 === true && r.json.features.liveV2 === true &&
       r.json.features.realVideoUpload === true && r.json.features.presence === true &&
       r.json.features.realPeopleOnly === true && r.json.features.videoThumbnail === true &&
       r.json.features.publishVerify === true && r.json.features.idempotentPublish === true &&
-      r.json.features.backupExport === true && !!r.json.persistence, r.json);
+      r.json.features.backupExport === true && r.json.features.videoEditor === true &&
+      r.json.features.hashtags === true && r.json.features.mentions === true &&
+      r.json.features.drafts === true && r.json.features.feedTabs === true &&
+      r.json.features.commentLikes === true && r.json.features.shareLinks === true &&
+      r.json.features.suggestions === true && !!r.json.persistence, r.json);
     check('health fundador ainda não reivindicado', r.json.founder.username === '@kaua_022_' &&
       r.json.founder.claimed === false, r.json.founder);
 
@@ -73,6 +91,13 @@ server.listen(0, async () => {
     check('feed sem demo, só vídeo real com mediaUrl', r.status === 200 &&
       r.json.videos.length === 1 && r.json.videos[0].id === 'real-antigo' &&
       r.json.videos.every((v) => v.mediaUrl && !v.demo), r.json.videos);
+    check('feed padrão tab=foryou + vídeo antigo migrado v20', r.json.tab === 'foryou' &&
+      r.json.precisaLogin === false &&
+      JSON.stringify(r.json.videos[0].hashtags) === '["revo"]' &&
+      Array.isArray(r.json.videos[0].mentions) && r.json.videos[0].mentions.length === 0 &&
+      r.json.videos[0].coverTimeSec === 0 &&
+      r.json.videos[0].sharePath === '/v/real-antigo' &&
+      r.json.videos[0].shareUrl === 'https://revo.exemplo.com/v/real-antigo', r.json.videos[0]);
     r = await call('GET', '/api/search?q=danca');
     check('busca sem demo', r.status === 200 && r.json.videos.length === 0 && r.json.users.length === 0, r.json);
     r = await call('GET', '/api/users/lia.danca');
@@ -173,9 +198,17 @@ server.listen(0, async () => {
     r = await call('GET', '/api/users/bia.teste', undefined, token2);
     check('perfil aba republicados só real', r.status === 200 && r.json.repostedVideos.length === 1 &&
       r.json.videos.every((v) => v.mediaUrl), r.json);
+    check('perfil dono vê curtidos + counts v20', r.json.likedPrivate === false &&
+      r.json.likedVideos.length === 1 && r.json.likedVideos[0].id === videoId &&
+      r.json.counts.videos === 0 && r.json.counts.likesReceived === 0 &&
+      r.json.counts.reposts === 1 && r.json.counts.liked === 1, r.json.counts);
     r = await call('GET', '/api/users/kaua_022_', undefined, token2);
     check('perfil fundador só vídeos reais', r.status === 200 && r.json.user.founder === true &&
       r.json.videos.length === 1 && r.json.videos[0].id === videoId, r.json.videos);
+    check('perfil de outro: curtidos privados + counts', r.json.likedPrivate === true &&
+      Array.isArray(r.json.likedVideos) && r.json.likedVideos.length === 0 &&
+      r.json.counts.videos === 1 && r.json.counts.likesReceived === 1 &&
+      r.json.counts.reposts === 0 && r.json.counts.liked === 0, r.json.counts);
 
     // DM (texto + vídeo) e notificações
     r = await call('POST', '/api/messages/bia.teste', { text: 'oi bia!', videoId }, token);
@@ -398,6 +431,7 @@ server.listen(0, async () => {
     check('backup por não-fundador -> 403', r.status === 403, r);
     r = await call('GET', '/api/admin/backup', undefined, token);
     check('fundador exporta backup sem tokens', r.status === 200 && r.json.ok === true &&
+      r.json.version === '20.0.0' && Array.isArray(r.json.backup.drafts) &&
       !!r.json.backup.users.kaua_022_ && Array.isArray(r.json.backup.videos) &&
       !('tokens' in r.json.backup), r.json && Object.keys(r.json.backup || {}));
     const backupExportado = r.json.backup;
@@ -412,6 +446,258 @@ server.listen(0, async () => {
     check('feed continua após restore', r.status === 200 &&
       r.json.videos.some((v) => v.id === video2Id), r.json.videos.map((v) => v.id));
 
+    // --- v20: hashtags + menções + coverTimeSec + sharePath na publicação ---
+    r = await call('POST', '/api/videos', {
+      caption: 'Grau com @kaua_022_ e @caio.teste e @ninguem.real e @bia.teste #GRAU #Revo',
+      tags: '#grau #Moto #REVO', hashtags: ['#Extra', 'extra'], mentions: ['@kaua_022_'],
+      coverTimeSec: 3.5, duration: 20, mediaUrl }, token2);
+    check('publicar v20 hashtags normalizadas únicas', r.status === 201 &&
+      JSON.stringify(r.json.video.hashtags) === '["grau","revo","moto","extra"]', r.json.video);
+    check('publicar v20 menções só conta real, sem autor/inválida',
+      JSON.stringify(r.json.video.mentions.map((m) => m.username)) ===
+        '["@kaua_022_","@caio.teste"]' &&
+      r.json.video.mentions[0].name === 'Kaua' && r.json.video.mentions[0].founder === true &&
+      r.json.video.mentions[0].verified === true &&
+      JSON.stringify(r.json.video.taggedUsers) === JSON.stringify(r.json.video.mentions),
+      r.json.video.mentions);
+    check('publicar v20 coverTimeSec + sharePath/shareUrl', r.json.video.coverTimeSec === 3.5 &&
+      r.json.video.sharePath === '/v/' + r.json.video.id &&
+      r.json.video.shareUrl === 'https://revo.exemplo.com/v/' + r.json.video.id, r.json.video);
+    const mentionVideoId = r.json.video.id;
+    r = await call('GET', '/api/notifications', undefined, token);
+    check('mencionado fundador recebe notificação mention', r.status === 200 &&
+      r.json.notifications.some((n) => n.type === 'mention' && n.from === '@bia.teste' &&
+        n.videoId === mentionVideoId), r.json.notifications.slice(0, 3));
+    r = await call('GET', '/api/notifications', undefined, token3);
+    check('mencionado caio recebe notificação mention', r.status === 200 &&
+      r.json.notifications.some((n) => n.type === 'mention' && n.from === '@bia.teste' &&
+        n.videoId === mentionVideoId), r.json.notifications.slice(0, 3));
+    for (const q of ['#grau', 'grau', '@caio.teste', 'caio.teste']) {
+      r = await call('GET', '/api/search?q=' + encodeURIComponent(q));
+      check('busca v20 acha por "' + q + '"', r.status === 200 &&
+        r.json.videos.some((v) => v.id === mentionVideoId), r.json.videos.map((v) => v.id));
+    }
+    r = await call('POST', '/api/videos',
+      { caption: 'Vídeo novo do Caio', tags: '#grau', mediaUrl }, token3);
+    check('publicar caio #grau cover padrão 0', r.status === 201 &&
+      JSON.stringify(r.json.video.hashtags) === '["grau"]' &&
+      r.json.video.coverTimeSec === 0 && r.json.video.mentions.length === 0, r.json.video);
+    const caioVideoId = r.json.video.id;
+
+    // hashtags em alta + vídeos da hashtag
+    r = await call('GET', '/api/hashtags');
+    const tagRevo = r.json.hashtags.find((h) => h.tag === 'revo');
+    const tagGrau = r.json.hashtags.find((h) => h.tag === 'grau');
+    check('hashtags trending reais ordenadas', r.status === 200 &&
+      r.json.hashtags[0].tag === 'revo' && tagRevo.count === 4 && tagRevo.videos === 4 &&
+      tagGrau.count === 2 && tagGrau.videos === 2 &&
+      r.json.hashtags.every((h) => !h.tag.startsWith('#')), r.json.hashtags);
+    r = await call('GET', '/api/hashtags/' + encodeURIComponent('#GRAU') + '/videos');
+    check('vídeos da hashtag #GRAU normaliza', r.status === 200 && r.json.tag === 'grau' &&
+      r.json.count === 2 && r.json.videos.some((v) => v.id === mentionVideoId) &&
+      r.json.videos.some((v) => v.id === caioVideoId), r.json);
+    r = await call('GET', '/api/hashtags/nao-existe/videos');
+    check('hashtag inexistente lista vazia honesta', r.status === 200 &&
+      r.json.count === 0 && r.json.videos.length === 0, r.json);
+
+    // feed tabs: following honesto + legado + foryou ranqueado
+    r = await call('GET', '/api/feed?tab=following');
+    check('following sem login vazio + precisaLogin', r.status === 200 &&
+      r.json.tab === 'following' && r.json.precisaLogin === true &&
+      r.json.videos.length === 0, r.json);
+    r = await call('GET', '/api/feed?tab=following&limit=50', undefined, token2);
+    check('following só seguidos + eu', r.status === 200 && r.json.tab === 'following' &&
+      r.json.precisaLogin === false &&
+      r.json.videos.some((v) => v.id === videoId) &&
+      r.json.videos.some((v) => v.id === mentionVideoId) &&
+      !r.json.videos.some((v) => v.id === caioVideoId) &&
+      !r.json.videos.some((v) => v.id === 'real-antigo'), r.json.videos.map((v) => v.id));
+    r = await call('GET', '/api/feed?following=1&limit=50', undefined, token2);
+    check('following=1 legado vira tab following', r.status === 200 &&
+      r.json.tab === 'following' &&
+      !r.json.videos.some((v) => v.id === caioVideoId), r.json.tab);
+    r = await call('GET', '/api/feed?tab=banana');
+    check('tab inválida -> 400', r.status === 400, r);
+    // engajamento real no vídeo da bia, depois um vídeo novíssimo sem nada:
+    // o foryou tem que pôr o engajado na frente do só-recente
+    await call('POST', '/api/videos/' + mentionVideoId + '/like', {}, token);
+    await call('POST', '/api/videos/' + mentionVideoId + '/like', {}, token3);
+    await call('POST', '/api/videos/' + mentionVideoId + '/comments', { text: 'grau top!' }, token);
+    await call('POST', '/api/videos/' + mentionVideoId + '/repost', {}, token3);
+    await call('POST', '/api/videos/' + mentionVideoId + '/share', {}, token);
+    r = await call('POST', '/api/videos',
+      { caption: 'Vídeo mais novo sem engajamento', tags: '#novo', mediaUrl }, token3);
+    const newestVideoId = r.json.video.id;
+    r = await call('GET', '/api/feed?tab=foryou&limit=50', undefined, token2);
+    const fyIds = r.json.videos.map((v) => v.id);
+    check('foryou ranqueia engajamento acima de só-recente', r.status === 200 &&
+      r.json.tab === 'foryou' && fyIds.includes('real-antigo') &&
+      fyIds.indexOf(mentionVideoId) < fyIds.indexOf(newestVideoId), fyIds);
+
+    // sugestões de pessoas reais
+    r = await call('GET', '/api/suggestions');
+    check('suggestions sem login: fundador primeiro, só reais', r.status === 200 &&
+      r.json.suggestions[0].username === '@kaua_022_' &&
+      r.json.suggestions[0].founder === true &&
+      r.json.suggestions.some((s) => s.username === '@bia.teste') &&
+      !r.json.suggestions.some((s) => /lia|demo/.test(s.username)), r.json.suggestions);
+    r = await call('GET', '/api/suggestions', undefined, token);
+    check('suggestions fundador: fora eu e quem sigo, online antes', r.status === 200 &&
+      !r.json.suggestions.some((s) => s.username === '@kaua_022_') &&
+      !r.json.suggestions.some((s) => s.username === '@bia.teste') &&
+      r.json.suggestions.findIndex((s) => s.username === '@caio.teste') <
+        r.json.suggestions.findIndex((s) => s.username === '@antiga') &&
+      r.json.suggestions.find((s) => s.username === '@caio.teste').online === true,
+      r.json.suggestions);
+    r = await call('GET', '/api/suggestions', undefined, token2);
+    check('suggestions bia: fora eu e fundador já seguido', r.status === 200 &&
+      !r.json.suggestions.some((s) => s.username === '@bia.teste') &&
+      !r.json.suggestions.some((s) => s.username === '@kaua_022_') &&
+      r.json.suggestions.some((s) => s.username === '@caio.teste'), r.json.suggestions);
+
+    // perfil v20 com estado atual
+    r = await call('GET', '/api/users/bia.teste', undefined, token2);
+    check('perfil bia dono: curtidos + counts', r.status === 200 &&
+      r.json.likedPrivate === false &&
+      r.json.likedVideos.some((v) => v.id === videoId) &&
+      r.json.counts.videos === 1 && r.json.counts.likesReceived === 2 &&
+      r.json.counts.reposts === 1 && r.json.counts.liked === 1, r.json.counts);
+    r = await call('GET', '/api/users/bia.teste', undefined, token);
+    check('perfil bia visto por outro: curtidos privados', r.status === 200 &&
+      r.json.likedPrivate === true && r.json.likedVideos.length === 0 &&
+      r.json.counts.liked === 1 && r.json.counts.videos === 1, r.json);
+    r = await call('GET', '/api/users/kaua_022_', undefined, token);
+    check('perfil fundador dono: curtidos + counts', r.status === 200 &&
+      r.json.likedPrivate === false &&
+      r.json.likedVideos.some((v) => v.id === mentionVideoId) &&
+      r.json.counts.videos === 2 && r.json.counts.likesReceived === 1 &&
+      r.json.counts.liked === 1, r.json.counts);
+
+    // comentários v20: replyToId, curtida, legado likeBase
+    r = await call('GET', '/api/videos/' + videoId + '/comments', undefined, token);
+    const biaComment = r.json.comments.find((c) => c.username === '@bia.teste');
+    check('comentário público v20 campos', r.status === 200 && !!biaComment &&
+      biaComment.likes === 0 && biaComment.likedByMe === false &&
+      biaComment.replyTo === '' && biaComment.replyToId === '' &&
+      !('likedBy' in biaComment), biaComment);
+    r = await call('POST', '/api/videos/' + videoId + '/comments',
+      { text: 'concordo!', replyToId: biaComment.id }, token3);
+    check('responder com replyToId deriva replyTo', r.status === 201 &&
+      r.json.comment.replyToId === biaComment.id &&
+      r.json.comment.replyTo === '@bia.teste' && r.json.comment.likes === 0, r.json.comment);
+    r = await call('POST', '/api/videos/' + videoId + '/comments',
+      { text: 'x', replyToId: 'c-nao-existe' }, token3);
+    check('replyToId inválido -> 400', r.status === 400, r);
+    r = await call('GET', '/api/notifications', undefined, token2);
+    check('resposta notifica autora do comentário', r.status === 200 &&
+      r.json.notifications.some((n) => n.type === 'comment-reply' &&
+        n.from === '@caio.teste' && n.videoId === videoId), r.json.notifications.slice(0, 3));
+    r = await call('POST', '/api/videos/' + videoId + '/comments/' + biaComment.id + '/like', {});
+    check('curtir comentário sem auth -> 401', r.status === 401, r);
+    r = await call('POST', '/api/videos/' + videoId + '/comments/c-nao-existe/like', {}, token);
+    check('curtir comentário inexistente -> 404', r.status === 404, r);
+    r = await call('POST', '/api/videos/' + videoId + '/comments/' + biaComment.id + '/like', {}, token);
+    check('curtir comentário', r.status === 200 && r.json.liked === true &&
+      r.json.likes === 1 && r.json.comment.likedByMe === true &&
+      !('likedBy' in r.json.comment), r.json);
+    r = await call('GET', '/api/videos/' + videoId + '/comments', undefined, token2);
+    check('likedByMe é de quem olha', r.json.comments.find((c) => c.id === biaComment.id)
+      .likedByMe === false &&
+      r.json.comments.find((c) => c.id === biaComment.id).likes === 1, r.json.comments);
+    r = await call('POST', '/api/videos/' + videoId + '/comments/' + biaComment.id + '/like', {}, token);
+    check('descurtir comentário (toggle)', r.status === 200 && r.json.liked === false &&
+      r.json.likes === 0 && r.json.comment.likedByMe === false, r.json);
+    r = await call('GET', '/api/videos/real-antigo/comments');
+    check('comentário legado likes número vira likeBase', r.status === 200 &&
+      r.json.comments.length === 1 && r.json.comments[0].likes === 7 &&
+      r.json.comments[0].likedByMe === false, r.json.comments);
+    r = await call('POST', '/api/videos/real-antigo/comments/c-antigo/like', {}, token2);
+    check('curtir legado soma sobre a base', r.status === 200 && r.json.liked === true &&
+      r.json.likes === 8, r.json);
+    r = await call('POST', '/api/videos/real-antigo/comments/c-antigo/like', {}, token2);
+    check('descurtir legado volta pra base', r.status === 200 && r.json.liked === false &&
+      r.json.likes === 7, r.json);
+
+    // rascunhos v20
+    r = await call('GET', '/api/drafts');
+    check('drafts sem auth -> 401', r.status === 401, r);
+    r = await call('POST', '/api/drafts', { caption: 'x' });
+    check('criar draft sem auth -> 401', r.status === 401, r);
+    r = await call('POST', '/api/drafts', {
+      caption: 'Rascunho #Grau com @kaua_022_', tags: '#rascunho', mediaUrl,
+      thumbUrl: thumbJson.mediaUrl, coverTimeSec: 2, duration: 12,
+      mood: 'Grau', song: 'som teste' }, token2);
+    check('criar rascunho campos do editor', r.status === 201 && !!r.json.draft.id &&
+      r.json.draft.username === '@bia.teste' &&
+      JSON.stringify(r.json.draft.hashtags) === '["grau","rascunho"]' &&
+      JSON.stringify(r.json.draft.mentions.map((m) => m.username)) === '["@kaua_022_"]' &&
+      r.json.draft.mediaUrl === mediaUrl && r.json.draft.thumbUrl === thumbJson.mediaUrl &&
+      r.json.draft.coverTimeSec === 2 && r.json.draft.duration === 12 &&
+      r.json.draft.mood === 'Grau' && r.json.draft.song === 'som teste' &&
+      r.json.draft.updatedAt > 0, r.json.draft);
+    const draftId = r.json.draft.id;
+    const draftUpdatedAt = r.json.draft.updatedAt;
+    r = await call('GET', '/api/drafts', undefined, token2);
+    check('listar meus rascunhos', r.status === 200 &&
+      r.json.drafts.some((d) => d.id === draftId), r.json.drafts);
+    r = await call('GET', '/api/drafts', undefined, token);
+    check('rascunho não vaza pra outro dono', r.status === 200 &&
+      !r.json.drafts.some((d) => d.id === draftId), r.json.drafts);
+    r = await call('GET', '/api/drafts/' + draftId, undefined, token);
+    check('GET rascunho de outro -> 404', r.status === 404, r);
+    r = await call('PUT', '/api/drafts/' + draftId, { caption: 'invadindo' }, token);
+    check('PUT rascunho de outro -> 404', r.status === 404, r);
+    r = await call('DELETE', '/api/drafts/' + draftId, undefined, token);
+    check('DELETE rascunho de outro -> 404', r.status === 404, r);
+    r = await call('PUT', '/api/drafts/' + draftId,
+      { mediaUrl: 'http://inseguro.exemplo/v.mp4' }, token2);
+    check('draft mediaUrl http -> 400 igual publicar', r.status === 400, r);
+    r = await call('PUT', '/api/drafts/' + draftId,
+      { mediaUrl: '/media/nao-existe-123.mp4' }, token2);
+    check('draft mediaUrl sumido -> 409 igual publicar', r.status === 409, r);
+    r = await call('PUT', '/api/drafts/' + draftId, {
+      caption: 'Rascunho editado #Moto @caio.teste', tags: '#editado', mood: 'Moto' }, token2);
+    check('editar rascunho recalcula hashtag/menção', r.status === 200 &&
+      JSON.stringify(r.json.draft.hashtags) === '["moto","editado"]' &&
+      JSON.stringify(r.json.draft.mentions.map((m) => m.username)) === '["@caio.teste"]' &&
+      r.json.draft.mood === 'Moto' && r.json.draft.mediaUrl === mediaUrl &&
+      r.json.draft.updatedAt >= draftUpdatedAt, r.json.draft);
+    r = await call('GET', '/api/drafts/' + draftId, undefined, token2);
+    check('GET meu rascunho', r.status === 200 && r.json.draft.id === draftId, r.json.draft);
+    r = await call('DELETE', '/api/drafts/' + draftId, undefined, token2);
+    check('apagar meu rascunho', r.status === 200 && r.json.ok === true, r);
+    r = await call('GET', '/api/drafts/' + draftId, undefined, token2);
+    check('rascunho apagado -> 404', r.status === 404, r);
+    r = await call('POST', '/api/auth/login', { username: 'antiga', password: 'senha-antiga' });
+    check('login antiga (dona dos 50 rascunhos)', r.status === 200 && !!r.json.token, r);
+    const tokenAntiga = r.json.token;
+    r = await call('GET', '/api/drafts', undefined, tokenAntiga);
+    check('antiga tem 50 rascunhos', r.status === 200 && r.json.drafts.length === 50,
+      r.json.drafts && r.json.drafts.length);
+    r = await call('POST', '/api/drafts', { caption: 'um a mais' }, tokenAntiga);
+    check('limite 50 rascunhos -> 409', r.status === 409 && /50/.test(r.json.error), r);
+
+    // compartilhar + página OG /v/:id
+    r = await call('POST', '/api/videos/' + videoId + '/share', {});
+    check('share retorna sharePath/shareUrl', r.status === 200 && r.json.shares >= 1 &&
+      r.json.sharePath === '/v/' + videoId &&
+      r.json.shareUrl === 'https://revo.exemplo.com/v/' + videoId, r.json);
+    let og = await fetch(base + '/v/' + video2Id);
+    const ogHtml = await og.text();
+    check('página /v/:id OG com capa e link REVO', og.status === 200 &&
+      (og.headers.get('content-type') || '').includes('text/html') &&
+      ogHtml.includes('property="og:title"') && ogHtml.includes('Vídeo com capa real') &&
+      ogHtml.includes('property="og:image"') &&
+      ogHtml.includes('https://revo.exemplo.com' + thumbJson.mediaUrl) &&
+      ogHtml.includes('href="https://revo.exemplo.com"') &&
+      ogHtml.includes('Abrir no REVO') &&
+      !ogHtml.includes('kfelipee581@gmail.com'), ogHtml.slice(0, 300));
+    og = await fetch(base + '/v/nao-existe');
+    const og404 = await og.text();
+    check('página /v/:id inexistente -> 404 HTML', og.status === 404 &&
+      (og.headers.get('content-type') || '').includes('text/html') &&
+      og404.includes('Vídeo não encontrado') && og404.includes('Abrir no REVO'), og404.slice(0, 200));
+
     // e-mail + OAuth honesto (preservado)
     r = await call('POST', '/api/auth/register', { email: 'kaua@exemplo.com', password: 'senha789', name: 'Kaua Email' });
     check('register por e-mail', r.status === 201 && r.json.user.email === 'kaua@exemplo.com', r);
@@ -424,6 +710,7 @@ server.listen(0, async () => {
   } catch (e) {
     console.error('ERRO', e); fails++;
   }
-  console.log(fails === 0 ? '\nTODOS OS TESTES PASSARAM ✅' : '\n' + fails + ' FALHA(S) ❌');
+  console.log(fails === 0 ? '\nTODOS OS TESTES PASSARAM ✅ (' + total + ' verificações)'
+    : '\n' + fails + ' FALHA(S) ❌ de ' + total + ' verificações');
   server.close(() => process.exit(fails ? 1 : 0));
 });

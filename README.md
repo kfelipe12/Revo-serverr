@@ -1,4 +1,4 @@
-# REVO server 👑 v18.0.0
+# REVO server 👑 v20.0.0
 
 Backend do app **REVO**: conta obrigatória (usuário, **e-mail**, **Google**, **Facebook**),
 **conta fundadora oficial @kaua_022_** reservada/verificada, **upload de vídeo
@@ -10,7 +10,37 @@ responder com `replyTo`, **mensagem de voz** com upload de áudio e vídeo),
 **notificações reais**, seguidores e **LIVE premium** (espectadores únicos
 com pico, ranking de presentes, reações, mensagem fixada, modo lento e
 título — controles só do dono). **Zero dependências** — só Node ≥ 18.
-Tudo retrocompatível com a v16: rotas e campos antigos continuam valendo.
+Tudo retrocompatível com a v19/v16: rotas e campos antigos continuam valendo.
+
+✂️ **Editor/social (v20):**
+- Publicar extrai **hashtags** de legenda/tags/campo `hashtags` (sem `#`,
+  minúsculas, únicas) e **menções** `@user` só de contas reais (autor e
+  inválidas fora), com `coverTimeSec` (segundo da capa) e notificação
+  `mention` pra quem foi marcado. `publicVideo` traz `hashtags[]`,
+  `mentions[]`/`taggedUsers[]` (`{username,name,founder,verified}`),
+  `coverTimeSec`, `sharePath` (`/v/:id`) e `shareUrl` (absoluto se
+  `REVO_PUBLIC_URL` estiver setada, senão o próprio `sharePath`).
+  Busca acha hashtag com/sem `#` e menção com/sem `@`.
+- Feed com abas: `?tab=foryou` (recência + engajamento real + autor
+  online/fundador, só ordena vídeo real) e `?tab=following` (só seguidos
+  + eu; sem login, lista vazia honesta com `precisaLogin:true`).
+  `following=1` legado continua valendo. Resposta traz `tab`.
+- `GET /api/hashtags` (em alta de vídeos reais: `{tag,count,videos}`) e
+  `GET /api/hashtags/:tag/videos`.
+- `GET /api/suggestions`: pessoas reais pra seguir (fundador primeiro,
+  online antes, fora quem já sigo).
+- Perfil traz `likedVideos` só pro dono (pros outros `[]` +
+  `likedPrivate:true`) e `counts {videos,likesReceived,reposts,liked}`.
+- Comentário com **curtida** (`POST .../comments/:commentId/like`,
+  toggle), `replyToId` validado no vídeo e `publicComment` com
+  `likes`/`likedByMe`/`replyTo`/`replyToId`. Comentário antigo com
+  `likes` número migra pra `likeBase` (a base não se perde).
+- **Rascunhos** do editor (`/api/drafts`, só o dono, máx. 50): legenda,
+  tags, hashtags, menções, mídia, capa, `coverTimeSec`, duração, mood e
+  música; `mediaUrl` validado igual ao publicar.
+- Compartilhar devolve `sharePath`/`shareUrl` e `GET /v/:id` é a página
+  pública do link (Open Graph com título/capa + “Abrir no REVO”, sem
+  dado privado; vídeo inexistente → 404 HTML).
 
 **v16 sem demo:** nenhum vídeo/pessoa de exemplo é semeado; a migração expurga
 vídeos `demo` e o antigo `founder-welcome` de bancos existentes. Feed, busca e
@@ -47,7 +77,7 @@ rota nenhuma.
 ```bash
 cd fluxo-server
 node server.js          # http://localhost:8787
-node test.js            # teste v18 (108 verificações)
+node test.js            # teste v20 (167 verificações)
 curl localhost:8787/api/health
 ```
 
@@ -68,7 +98,7 @@ Sem servidor configurado o app continua funcionando 100% offline.
 3. Deploy. A URL pública fica `https://fluxo-server.onrender.com`
    (confere o nome exato no painel).
 4. Testa: abre `https://SUA-URL/api/health` no navegador — tem que voltar
-   `{"ok":true,"app":"REVO","version":"18.0.0","features":{"chatV2":true,"liveV2":true,"realVideoUpload":true,"presence":true,"realPeopleOnly":true,"videoThumbnail":true,"publishVerify":true,"idempotentPublish":true,"backupExport":true},...}`.
+   `{"ok":true,"app":"REVO","version":"20.0.0","features":{"chatV2":true,"liveV2":true,"realVideoUpload":true,"presence":true,"realPeopleOnly":true,"videoThumbnail":true,"publishVerify":true,"idempotentPublish":true,"backupExport":true,"videoEditor":true,"hashtags":true,"mentions":true,"drafts":true,"feedTabs":true,"commentLikes":true,"shareLinks":true,"suggestions":true},...}`.
 5. No app FLUXO: **Configurações → Servidor online → URL do servidor**,
    cola a URL, liga **Modo online** e entra/cria conta.
    (Opcional: **Só no Wi-Fi** pra não gastar dados móveis.)
@@ -132,20 +162,27 @@ Auth: header `Authorization: Bearer <token>` (vale 30 dias).
 | `/api/me` | GET/PATCH | meu perfil / editar nome e bio |
 | `/api/presence` | POST 🔒 | heartbeat de presença (online = visto há <45s) |
 | `/api/people` | GET | só contas reais: `{people:[{username,name,online,lastSeen,followers,following,founder,verified,followingByMe}]}` (fundador não reivindicado fica fora) |
+| `/api/suggestions?limit=` | GET | pessoas reais pra seguir (fundador primeiro, online antes, fora quem já sigo): `{suggestions:[publicPerson]}` |
+| `/api/hashtags?limit=` | GET | hashtags em alta de vídeos reais: `{hashtags:[{tag,count,videos}]}` |
+| `/api/hashtags/:tag/videos` | GET | vídeos reais da hashtag (aceita com/sem `#`): `{tag,count,videos}` |
 | `/api/uploads/video` | POST 🔒 | upload cru do arquivo (mp4/webm/mov/m4v, ≤50 MB) → `{id,mediaUrl,size,contentType}` |
 | `/api/uploads/audio` | POST 🔒 | upload cru de áudio (m4a/mp3/ogg/wav/webm, ≤10 MB) → `{id,mediaUrl,size,contentType}` |
 | `/media/<arquivo>` | GET | arquivo de vídeo/áudio, com Range/206 |
-| `/api/feed?limit=&mood=&following=1` | GET | feed só de vídeos reais (com `reposts`/`repostedBy`) |
-| `/api/videos` | POST 🔒 | publicar (metadados + `mediaUrl` obrigatório do upload) |
+| `/api/feed?tab=foryou\|following&limit=&mood=` | GET | feed só de vídeos reais; `foryou` ranqueia recência+engajamento+online/fundador, `following` só seguidos+eu (sem login: `[]` + `precisaLogin:true`); `following=1` legado vale; resposta traz `tab` |
+| `/api/videos` | POST 🔒 | publicar (metadados + `mediaUrl` obrigatório do upload; aceita `hashtags`, `mentions`/`taggedUsers`, `coverTimeSec` — hashtag/menção também saem da legenda/tags) |
+| `/api/drafts` | GET/POST 🔒 | meus rascunhos / criar (máx. 50; campos do editor, `mediaUrl` validado igual publicar) |
+| `/api/drafts/:id` | GET/PUT/DELETE 🔒 | rascunho só do dono (de outro → 404) |
 | `/api/videos/:id` | GET/DELETE 🔒 | ver / apagar (dono) |
 | `/api/videos/:id/like` | POST 🔒 | curtir/descurtir |
 | `/api/videos/:id/repost` | POST 🔒 | republicar/desfazer → `{reposted, reposts, repostedBy}` |
 | `/api/videos/:id/reposts` | GET | quem republicou: `{reposts, repostedBy:[{username,name}]}` |
-| `/api/videos/:id/share` | POST | contar compartilhamento |
-| `/api/videos/:id/comments` | GET/POST 🔒 | comentários |
-| `/api/users/:username` | GET | perfil + vídeos + `repostedVideos` |
+| `/api/videos/:id/share` | POST | contar compartilhamento → `{shares, sharePath, shareUrl}` |
+| `/v/:id` | GET | página pública do link compartilhado (OG título/capa + abrir no REVO; inexistente → 404 HTML) |
+| `/api/videos/:id/comments` | GET/POST 🔒 | comentários (`publicComment` com `likes`/`likedByMe`/`replyTo`/`replyToId`; POST aceita `replyToId` do próprio vídeo) |
+| `/api/videos/:id/comments/:commentId/like` | POST 🔒 | curtir/descurtir comentário → `{liked, likes, comment}` |
+| `/api/users/:username` | GET | perfil + vídeos + `repostedVideos` + `likedVideos` (só dono; senão `[]` + `likedPrivate:true`) + `counts` |
 | `/api/users/:username/follow` | POST 🔒 | seguir/deixar de seguir |
-| `/api/search?q=` | GET | buscar vídeos e usuários |
+| `/api/search?q=` | GET | buscar vídeos e usuários (hashtag com/sem `#`, menção com/sem `@`) |
 | `/api/conversations` | GET 🔒 | minhas conversas (com `typing` por conversa) |
 | `/api/typing` | POST 🔒 | `{to, typing}` — digitando… (expira em 4s) |
 | `/api/messages/:username` | GET/POST 🔒 | conversa (`typing` do outro + mensagens com `kind/mediaUrl/duration/replyTo/reactions/readAt`) / enviar `{text?, kind?: text\|video\|voice, mediaUrl? (/media/ ou https), replyTo?, duration?, videoId?}` |
@@ -173,7 +210,9 @@ atualizam `lastSeen`; online = visto há menos de 45 segundos.
 ## Variáveis de ambiente
 
 `PORT`, `FLUXO_DB`, `FLUXO_CORS`, `REVO_UPLOAD_DIR` (padrão: `data/uploads`
-ao lado do banco), `REVO_FOUNDER_CLAIM_CODE` (**secreto, só no host** — é
+ao lado do banco), `REVO_PUBLIC_URL` (opcional: URL pública do REVO pra
+`shareUrl` absoluto e link da página `/v/:id`; sem ela, `shareUrl` é o
+`sharePath`), `REVO_FOUNDER_CLAIM_CODE` (**secreto, só no host** — é
 ele que reivindica a conta fundadora; e-mail sozinho nunca reivindica),
 `REVO_FOUNDER_EMAIL` (opcional: sobrescreve o e-mail padrão do fundador,
 usado só pra reconhecer o dono em login Google/Facebook verificado e pra
@@ -181,7 +220,7 @@ reservar esse e-mail no cadastro), `GOOGLE_CLIENT_ID`, `FACEBOOK_APP_ID`,
 `FACEBOOK_APP_SECRET`.
 
 
-## Atualizar o servidor que já está no Render (v18)
+## Atualizar o servidor que já está no Render (v20)
 
 1. No GitHub `kfelipe12/Revo-serverr`: **Add file → Upload files** e sobe
    `server.js`, `test.js` e `README.md` novos (sobrescreve) → **Commit changes**.
@@ -198,3 +237,5 @@ reservar esse e-mail no cadastro), `GOOGLE_CLIENT_ID`, `FACEBOOK_APP_ID`,
 Banco antigo migra sozinho: vídeos demo e o `founder-welcome` são expurgados,
 vídeos reais e contas ficam; se tu já tinha conta, ela vira fundadora
 verificada com a mesma senha; contas existentes passam a te seguir.
+Na v20, vídeos antigos ganham hashtags/menções extraídas da legenda/tags,
+comentários antigos guardam a contagem em `likeBase` e `drafts` nasce vazio.

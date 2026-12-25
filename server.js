@@ -29,6 +29,13 @@
  * LIMITE HONESTO: em host grátis com disco efêmero (Render free) o
  * .bak mora no mesmo disco e some junto num restart; persistência de
  * verdade pede disco persistente/banco/storage externo.
+ *
+ * v20 editor/social (retrocompatível): hashtags e menções reais na
+ * publicação (extraídas de legenda/tags, menção só de conta real),
+ * coverTimeSec, feed com abas foryou/following, hashtags em alta,
+ * sugestões de pessoas reais, perfil com curtidos privados + counts,
+ * curtida em comentário (likedBy interno + likeBase legado),
+ * rascunhos do dono e link compartilhável /v/:id com Open Graph.
  */
 const http = require('http');
 const fs = require('fs');
@@ -70,7 +77,61 @@ const FOUNDER_USERNAME = 'kaua_022_';
 const FOUNDER_CLAIM_CODE = process.env.REVO_FOUNDER_CLAIM_CODE || '';
 const FOUNDER_EMAIL = (process.env.REVO_FOUNDER_EMAIL || 'kfelipee581@gmail.com').trim().toLowerCase();
 const RESERVED_USERNAMES = new Set([FOUNDER_USERNAME, 'revo', 'revo.oficial', 'admin', 'suporte', 'official']);
+// v20: URL pública opcional pra montar shareUrl absoluto e o link
+// "abrir no REVO" da página /v/:id. Sem ela, shareUrl = sharePath.
+const PUBLIC_URL = String(process.env.REVO_PUBLIC_URL || '').trim().replace(/\/+$/, '');
 const STARTED_AT = Date.now();
+
+// ---------- helpers puros v20 (antes do banco: a migração usa) ----------
+const cleanUser = (s) => String(s || '').trim().toLowerCase().replace(/^@/, '');
+function normalizeHashtag(raw) {
+  const m = /^[\p{L}\p{N}_]+/u.exec(String(raw || '').trim().replace(/^#+/, '').toLowerCase());
+  return m ? m[0].slice(0, 50) : '';
+}
+function extractHashtags(caption, tags, extra) {
+  const out = [], seen = new Set();
+  const push = (raw) => { const t = normalizeHashtag(raw);
+    if (t && !seen.has(t) && out.length < 30) { seen.add(t); out.push(t); } };
+  for (const m of String(caption || '').matchAll(/#([\p{L}\p{N}_]+)/gu)) push(m[1]);
+  const fromTokens = (value) => {
+    const items = Array.isArray(value) ? value : String(value || '').split(/[\s,]+/);
+    for (const item of items) {
+      const s = String(item || '').trim();
+      if (!s) continue;
+      if (s.includes('#')) for (const m of s.matchAll(/#([\p{L}\p{N}_]+)/gu)) push(m[1]);
+      else push(s); // tags sem # também viram hashtag ("grau, moto")
+    }
+  };
+  fromTokens(tags);
+  fromTokens(extra);
+  return out;
+}
+function extractMentionCandidates(texts, extra) {
+  const out = [], seen = new Set();
+  const push = (raw) => { const u = cleanUser(raw).replace(/\.+$/, '');
+    if (u && !seen.has(u) && out.length < 30) { seen.add(u); out.push(u); } };
+  for (const text of [].concat(texts || []))
+    for (const m of String(text || '').matchAll(/@([A-Za-z0-9_.]{3,30})/g)) push(m[1]);
+  const items = Array.isArray(extra) ? extra : String(extra || '').split(/[\s,]+/);
+  for (const item of items) {
+    const s = String(item || '').trim();
+    if (!s) continue;
+    if (s.includes('@')) for (const m of s.matchAll(/@([A-Za-z0-9_.]{3,30})/g)) push(m[1]);
+    else if (typeof item === 'object' && item) push(item.username || '');
+    else push(s);
+  }
+  return out;
+}
+function parseCoverTimeSec(value, duration) {
+  const n = parseFloat(value);
+  if (!Number.isFinite(n) || n <= 0) return 0;
+  const cap = Math.min(600, Math.max(0, parseFloat(duration) || 600));
+  return Math.round(Math.min(n, cap) * 1000) / 1000;
+}
+const sharePathFor = (videoId) => '/v/' + videoId;
+const shareUrlFor = (videoId) => PUBLIC_URL ? PUBLIC_URL + sharePathFor(videoId) : sharePathFor(videoId);
+const escapeHtml = (s) => String(s || '').replace(/&/g, '&amp;').replace(/</g, '&lt;')
+  .replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');
 
 // ---------- banco ----------
 function founderUser() {
@@ -87,6 +148,7 @@ function seed() {
     messages: [],     // {id,from,to,text,videoId,createdAt,readBy:[]}
     notifications: [], // {id,to,type,from,videoId,text,createdAt,read}
     lives: {},        // id -> {id,username,title,chat:[],hearts,startedAt,lastSeen,ended}
+    drafts: [],       // v20: rascunhos do editor {id,username,caption,tags,...}
   };
 }
 let db;
@@ -100,7 +162,7 @@ catch (e) {
 // migração v7: bancos antigos ganham reposts/email/providers sem perder dados
 db.users = db.users || {}; db.tokens = db.tokens || {}; db.videos = db.videos || [];
 db.follows = db.follows || {}; db.messages = db.messages || []; db.lives = db.lives || {};
-db.notifications = db.notifications || [];
+db.notifications = db.notifications || []; db.drafts = db.drafts || [];
 for (const m of db.messages) { // migração v17: campos do chat premium
   m.readBy = m.readBy || [m.from]; m.videoId = m.videoId || '';
   m.kind = m.kind || (m.videoId ? 'video' : 'text');
@@ -109,7 +171,36 @@ for (const m of db.messages) { // migração v17: campos do chat premium
   if (!Array.isArray(m.reactions)) m.reactions = [];
   for (const r of m.reactions) r.users = (r.users || []).map((u) => u.startsWith('@') ? u : '@' + u);
 }
-for (const v of db.videos) { v.likes = v.likes || []; v.comments = v.comments || []; v.reposts = v.reposts || []; }
+for (const v of db.videos) { // migração v20: hashtags/menções/capa + like de comentário
+  v.likes = v.likes || []; v.comments = v.comments || []; v.reposts = v.reposts || [];
+  if (!Array.isArray(v.hashtags)) v.hashtags = extractHashtags(v.caption, v.tags);
+  else v.hashtags = extractHashtags('', '', v.hashtags);
+  if (!Array.isArray(v.mentions)) {
+    v.mentions = extractMentionCandidates([v.caption, v.tags]).filter((u) => {
+      const acc = db.users[u];
+      return u !== cleanUser(v.username) && acc &&
+        !(u === FOUNDER_USERNAME && !acc.claimed) &&
+        !!(acc.passHash || acc.claimed || Object.keys(acc.providers || {}).length);
+    });
+  } else v.mentions = v.mentions.map(cleanUser).filter(Boolean);
+  v.taggedUsers = [...v.mentions];
+  v.coverTimeSec = parseCoverTimeSec(v.coverTimeSec, v.duration);
+  for (const c of v.comments) { // likes número legado -> likeBase, likedBy nasce vazio
+    if (!Array.isArray(c.likedBy)) { c.likeBase = Math.max(0, parseInt(c.likes, 10) || 0); c.likedBy = []; }
+    c.likeBase = Math.max(0, parseInt(c.likeBase, 10) || 0);
+    c.replyTo = c.replyTo || ''; c.replyToId = c.replyToId || '';
+  }
+}
+for (const d of db.drafts) { // migração v20: rascunhos ganham campos do editor
+  d.caption = d.caption || ''; d.tags = d.tags || '';
+  if (!Array.isArray(d.hashtags)) d.hashtags = extractHashtags(d.caption, d.tags);
+  if (!Array.isArray(d.mentions)) d.mentions = [];
+  d.mediaUrl = d.mediaUrl || ''; d.thumbUrl = d.thumbUrl || '';
+  d.coverTimeSec = parseCoverTimeSec(d.coverTimeSec, d.duration);
+  d.duration = d.duration || 0; d.mood = d.mood || 'Tudo'; d.song = d.song || '';
+  d.createdAt = d.createdAt || d.updatedAt || Date.now();
+  d.updatedAt = d.updatedAt || d.createdAt;
+}
 // migração v16: expurga vídeos demo e o antigo founder-welcome de bancos
 // existentes (Render). Vídeos reais de contas reais ficam intactos.
 db.videos = db.videos.filter((v) => !v.demo && v.id !== 'founder-welcome');
@@ -166,6 +257,22 @@ function isRealVideo(v) {
     String(v.mediaUrl || '').trim() && isRealAccount(db.users[cleanUser(v.username)]));
 }
 const realVideos = () => db.videos.filter(isRealVideo);
+// v20: menção só vale pra conta real (fundador só depois de reivindicado),
+// nunca o próprio autor; inválida é ignorada em silêncio.
+function resolveMentions(candidates, authorUsername) {
+  return [...new Set((candidates || []).map(cleanUser))].filter((u) =>
+    u && u !== authorUsername && isRealAccount(db.users[u]));
+}
+function publicMention(u) {
+  const acc = db.users[u] || {};
+  return { username: '@' + u, name: acc.name || u,
+    founder: u === FOUNDER_USERNAME, verified: u === FOUNDER_USERNAME || !!acc.verified };
+}
+const videoHashtags = (v) => Array.isArray(v.hashtags)
+  ? extractHashtags('', '', v.hashtags) : extractHashtags(v.caption, v.tags);
+const videoMentions = (v) => resolveMentions(
+  Array.isArray(v.mentions) ? v.mentions
+    : extractMentionCandidates([v.caption, v.tags]), cleanUser(v.username));
 function publicPerson(u, me) {
   const lastSeen = u.lastSeen || null;
   return { username: '@' + u.username, name: u.name, online: !!(lastSeen && now() - lastSeen < 45000),
@@ -187,8 +294,12 @@ function publicUser(u) {
     badge: isFounder ? '👑 Fundador verificado' : (u.verified ? '✔ Verificado' : '') };
 }
 function publicVideo(v, me) {
+  const mentions = videoMentions(v).map(publicMention);
   return {
     id: v.id, username: v.username, name: v.name, caption: v.caption, tags: v.tags,
+    hashtags: videoHashtags(v), mentions, taggedUsers: mentions,
+    coverTimeSec: parseCoverTimeSec(v.coverTimeSec, v.duration),
+    sharePath: sharePathFor(v.id), shareUrl: shareUrlFor(v.id),
     song: v.song, emoji: v.emoji, mood: v.mood, mediaUrl: v.mediaUrl, duration: v.duration,
     thumbUrl: v.thumbUrl || '', mediaSize: v.mediaSize || null,
     mediaExists: mediaInfo(v.mediaUrl).exists,
@@ -203,6 +314,93 @@ function publicVideo(v, me) {
     followingByMe: me ? (db.follows[me] || []).includes(cleanUser(v.username)) : false,
     createdAt: v.createdAt,
   };
+}
+// v20: likedBy é interno; fora vai só a contagem (likeBase legado + novos).
+function commentLikes(c) {
+  const base = Array.isArray(c.likedBy)
+    ? Math.max(0, parseInt(c.likeBase, 10) || 0)
+    : Math.max(0, parseInt(c.likes, 10) || 0);
+  return base + (Array.isArray(c.likedBy) ? c.likedBy.length : 0);
+}
+function publicComment(c, me) {
+  return { id: c.id, username: c.username, name: c.name, text: c.text,
+    replyTo: c.replyTo || '', replyToId: c.replyToId || '',
+    likes: commentLikes(c),
+    likedByMe: !!(me && Array.isArray(c.likedBy) && c.likedBy.includes(me)),
+    createdAt: c.createdAt,
+    founder: cleanUser(c.username) === FOUNDER_USERNAME,
+    verified: cleanUser(c.username) === FOUNDER_USERNAME || !!c.verified };
+}
+function publicDraft(d) {
+  const mentions = resolveMentions(
+    Array.isArray(d.mentions) ? d.mentions : [], cleanUser(d.username)).map(publicMention);
+  return { id: d.id, username: '@' + cleanUser(d.username),
+    caption: d.caption || '', tags: d.tags || '',
+    hashtags: Array.isArray(d.hashtags) ? extractHashtags('', '', d.hashtags)
+      : extractHashtags(d.caption, d.tags),
+    mentions, taggedUsers: mentions,
+    mediaUrl: d.mediaUrl || '', thumbUrl: d.thumbUrl || '',
+    coverTimeSec: parseCoverTimeSec(d.coverTimeSec, d.duration),
+    duration: d.duration || 0, mood: d.mood || 'Tudo', song: d.song || '',
+    createdAt: d.createdAt || d.updatedAt || null, updatedAt: d.updatedAt || d.createdAt || null };
+}
+// mesma validação do publicar: /media/... existente ou https; '' se vazio.
+function validateMediaUrl(raw) {
+  const mediaUrl = String(raw || '').trim().slice(0, 500);
+  if (!mediaUrl) return { mediaUrl: '' };
+  if (!(/^\/media\/[A-Za-z0-9][A-Za-z0-9._-]*$/.test(mediaUrl) || mediaUrl.startsWith('https://')))
+    return { error: 'mediaUrl inválido (use /media/... do upload ou uma URL https)', status: 400 };
+  const info = mediaInfo(mediaUrl);
+  if (info.local && !info.exists)
+    return { error: 'o arquivo do vídeo não está mais no servidor (pode ter reiniciado e apagado) — envia o vídeo de novo', status: 409 };
+  return { mediaUrl, info };
+}
+function cleanThumbUrl(raw) {
+  let thumbUrl = String(raw || '').trim().slice(0, 500);
+  if (thumbUrl && !(/^\/media\/[A-Za-z0-9][A-Za-z0-9._-]*$/.test(thumbUrl) || thumbUrl.startsWith('https://')))
+    thumbUrl = '';
+  if (thumbUrl && mediaInfo(thumbUrl).local && !mediaInfo(thumbUrl).exists) thumbUrl = '';
+  return thumbUrl;
+}
+// v20 rascunho: monta/valida os campos do editor (criar e editar).
+function draftFieldsFrom(body, base, ownerUsername) {
+  const caption = body.caption !== undefined ? String(body.caption || '').slice(0, 300) : (base.caption || '');
+  const tags = body.tags !== undefined ? String(body.tags || '').slice(0, 200) : (base.tags || '');
+  let mediaUrl = base.mediaUrl || '';
+  if (body.mediaUrl !== undefined) {
+    const check = validateMediaUrl(body.mediaUrl); // igual publicar, se presente
+    if (check.error) return check;
+    mediaUrl = check.mediaUrl;
+  }
+  const duration = body.duration !== undefined
+    ? Math.min(600, Math.max(0, parseInt(body.duration, 10) || 0)) : (base.duration || 0);
+  const textTouched = body.caption !== undefined || body.tags !== undefined;
+  const hashtags = (textTouched || body.hashtags !== undefined || !base.id)
+    ? extractHashtags(caption, tags, body.hashtags)
+    : extractHashtags('', '', base.hashtags || []);
+  const mentions = (textTouched || body.mentions !== undefined ||
+      body.taggedUsers !== undefined || !base.id)
+    ? resolveMentions([...extractMentionCandidates([caption, tags], body.mentions),
+        ...extractMentionCandidates([], body.taggedUsers)], ownerUsername)
+    : resolveMentions(base.mentions || [], ownerUsername);
+  return { fields: { caption, tags, hashtags, mentions, taggedUsers: [...mentions],
+    mediaUrl, thumbUrl: body.thumbUrl !== undefined ? cleanThumbUrl(body.thumbUrl) : (base.thumbUrl || ''),
+    coverTimeSec: parseCoverTimeSec(
+      body.coverTimeSec !== undefined ? body.coverTimeSec : base.coverTimeSec, duration || 600),
+    duration,
+    mood: body.mood !== undefined ? String(body.mood || 'Tudo').slice(0, 40) : (base.mood || 'Tudo'),
+    song: body.song !== undefined ? String(body.song || '').slice(0, 120) : (base.song || '') } };
+}
+// v20 foryou: recência + engajamento real + autor online/fundador.
+// Só ordena vídeos reais existentes — nunca inventa vídeo.
+function feedScore(v) {
+  const ageHours = Math.max(0, (now() - (v.createdAt || 0)) / 3600000);
+  const engagement = Math.min(100, (v.likes || []).length * 3 +
+    (v.comments || []).length * 4 + (v.reposts || []).length * 5 + (v.shares || 0) * 2);
+  const author = db.users[cleanUser(v.username)] || {};
+  const online = author.lastSeen && now() - author.lastSeen < 45000 ? 10 : 0;
+  const founder = cleanUser(v.username) === FOUNDER_USERNAME ? 8 : 0;
+  return 50 * Math.exp(-ageHours / 72) + engagement + online + founder;
 }
 function notify(to, type, from, videoId, text) {
   if (!to || to === from) return;
@@ -290,7 +488,6 @@ function issueToken(username) {
   db.tokens[sha(token)] = { username, expiresAt: now() + TOKEN_TTL_MS };
   return token;
 }
-const cleanUser = (s) => String(s || '').trim().toLowerCase().replace(/^@/, '');
 const validUser = (s) => /^[a-z0-9_.]{3,30}$/.test(s);
 const cleanEmail = (s) => String(s || '').trim().toLowerCase();
 const validEmail = (s) => /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(s);
@@ -345,10 +542,15 @@ function send(res, code, obj) {
     'Access-Control-Allow-Origin': CORS,
     'Access-Control-Allow-Headers': 'Content-Type, Authorization, Range',
     'Access-Control-Expose-Headers': 'Content-Range, Accept-Ranges, Content-Length',
-    'Access-Control-Allow-Methods': 'GET,POST,PATCH,DELETE,OPTIONS',
+    'Access-Control-Allow-Methods': 'GET,POST,PUT,PATCH,DELETE,OPTIONS',
     'X-Content-Type-Options': 'nosniff',
   });
   res.end(body);
+}
+function sendHtml(res, code, html) {
+  res.writeHead(code, { 'Content-Type': 'text/html; charset=utf-8',
+    'Access-Control-Allow-Origin': CORS, 'X-Content-Type-Options': 'nosniff' });
+  res.end(html);
 }
 function readBody(req, maxBody) {
   const limit = maxBody || MAX_BODY;
@@ -459,11 +661,42 @@ async function route(req, res) {
   if (p === '/api/uploads/thumbnail' && method === 'POST') return handleUpload(req, res, 'thumbnail');
   if (rateLimited(req.socket.remoteAddress || '?')) return send(res, 429, { error: 'muitas requisições, espera um pouco' });
 
+  // v20: página pública do link compartilhado (só dados públicos do vídeo)
+  if (seg[0] === 'v' && seg[1] && seg.length === 2 && method === 'GET') {
+    const v = realVideos().find((x) => x.id === seg[1]);
+    const openUrl = PUBLIC_URL || '/';
+    if (!v) return sendHtml(res, 404, '<!doctype html><html lang="pt-BR"><head><meta charset="utf-8">' +
+      '<meta name="viewport" content="width=device-width,initial-scale=1"><title>Vídeo não encontrado · REVO</title></head>' +
+      '<body style="font-family:sans-serif;background:#07131F;color:#fff;padding:24px">' +
+      '<h1>Vídeo não encontrado</h1><p>Esse link não aponta pra um vídeo do REVO.</p>' +
+      '<p><a style="color:#4dd0ff" href="' + escapeHtml(openUrl) + '">Abrir no REVO</a></p></body></html>');
+    const title = v.caption || 'Vídeo no REVO';
+    const author = '@' + cleanUser(v.username);
+    const thumb = v.thumbUrl ? (v.thumbUrl.startsWith('https://') ? v.thumbUrl
+      : (PUBLIC_URL ? PUBLIC_URL + v.thumbUrl : v.thumbUrl)) : '';
+    const hashtags = videoHashtags(v).map((t) => '#' + t).join(' ');
+    return sendHtml(res, 200, '<!doctype html><html lang="pt-BR"><head><meta charset="utf-8">' +
+      '<meta name="viewport" content="width=device-width,initial-scale=1">' +
+      '<title>' + escapeHtml(title) + ' · REVO</title>' +
+      '<meta property="og:type" content="video.other">' +
+      '<meta property="og:site_name" content="REVO">' +
+      '<meta property="og:title" content="' + escapeHtml(title) + '">' +
+      '<meta property="og:description" content="' + escapeHtml(author + ' no REVO' + (hashtags ? ' · ' + hashtags : '')) + '">' +
+      '<meta property="og:url" content="' + escapeHtml(shareUrlFor(v.id)) + '">' +
+      (thumb ? '<meta property="og:image" content="' + escapeHtml(thumb) + '">' : '') +
+      '</head><body style="font-family:sans-serif;background:#07131F;color:#fff;padding:24px">' +
+      '<h1>' + escapeHtml(title) + '</h1><p>' + escapeHtml(author) + ' no REVO</p>' +
+      (thumb ? '<p><img alt="Capa do vídeo" style="max-width:100%;border-radius:12px" src="' + escapeHtml(thumb) + '"></p>' : '') +
+      '<p><a style="color:#4dd0ff" href="' + escapeHtml(openUrl) + '">Abrir no REVO</a></p></body></html>');
+  }
+
   if (p === '/' || p === '/api/health')
-    return send(res, 200, { ok: true, app: 'REVO', version: '19.0.0', videos: realVideos().length,
+    return send(res, 200, { ok: true, app: 'REVO', version: '20.0.0', videos: realVideos().length,
       users: Object.values(db.users).filter(isRealAccount).length, uptimeMs: now() - STARTED_AT, time: now(),
       features: { chatV2: true, liveV2: true, realVideoUpload: true, presence: true, realPeopleOnly: true,
-        videoThumbnail: true, publishVerify: true, idempotentPublish: true, backupExport: true },
+        videoThumbnail: true, publishVerify: true, idempotentPublish: true, backupExport: true,
+        videoEditor: true, hashtags: true, mentions: true, drafts: true, feedTabs: true,
+        commentLikes: true, shareLinks: true, suggestions: true },
       persistence: { mode: 'json+backup-local', restoredFromBackup,
         warning: 'host grátis com disco efêmero pode apagar banco e uploads em restart' },
       founder: { username: '@' + FOUNDER_USERNAME, claimed: !!(db.users[FOUNDER_USERNAME] || {}).claimed },
@@ -501,7 +734,7 @@ async function route(req, res) {
     if (me.username !== FOUNDER_USERNAME || !me.claimed)
       return send(res, 403, { error: 'só o fundador reivindicado exporta backup' });
     const { tokens, ...rest } = db; // tokens de sessão não vão no backup
-    return send(res, 200, { ok: true, app: 'REVO', version: '19.0.0',
+    return send(res, 200, { ok: true, app: 'REVO', version: '20.0.0',
       exportedAt: now(), backup: rest,
       note: 'guarda este arquivo: ele restaura contas/vídeos/mensagens se o servidor grátis apagar tudo (arquivos de vídeo em /media não vão dentro)' });
   }
@@ -515,7 +748,8 @@ async function route(req, res) {
     const keepTokens = db.tokens;
     db = { users: incoming.users, tokens: keepTokens, videos: incoming.videos,
       follows: incoming.follows || {}, messages: incoming.messages || [],
-      notifications: incoming.notifications || [], lives: incoming.lives || {} };
+      notifications: incoming.notifications || [], lives: incoming.lives || {},
+      drafts: Array.isArray(incoming.drafts) ? incoming.drafts : [] };
     if (!db.users[FOUNDER_USERNAME]) db.users[FOUNDER_USERNAME] = founderUser();
     db.videos = db.videos.filter((v) => !v.demo && v.id !== 'founder-welcome');
     save();
@@ -648,35 +882,82 @@ async function route(req, res) {
         (b.followers - a.followers) || String(a.username).localeCompare(String(b.username)));
     return send(res, 200, { people });
   }
+  // v20: sugestões — pessoas reais, fundador primeiro, online antes,
+  // fora quem eu já sigo (e eu mesmo). Sem conta real, lista vazia honesta.
+  if (p === '/api/suggestions' && method === 'GET') {
+    const limit = Math.min(50, Math.max(1, parseInt(url.searchParams.get('limit') || '20', 10) || 20));
+    const following = new Set(me ? (db.follows[me.username] || []) : []);
+    const suggestions = Object.values(db.users).filter(isRealAccount)
+      .filter((u) => !me || (u.username !== me.username && !following.has(u.username)))
+      .map((u) => publicPerson(u, me))
+      .sort((a, b) => (b.founder - a.founder) || (b.online - a.online) ||
+        (b.followers - a.followers) || String(a.username).localeCompare(String(b.username)))
+      .slice(0, limit);
+    return send(res, 200, { suggestions });
+  }
+  // v20: hashtags em alta só de vídeos reais
+  if (p === '/api/hashtags' && method === 'GET') {
+    const limit = Math.min(100, Math.max(1, parseInt(url.searchParams.get('limit') || '30', 10) || 30));
+    const byTag = new Map();
+    for (const v of realVideos())
+      for (const tag of videoHashtags(v)) {
+        const cur = byTag.get(tag) || { tag, count: 0, videos: 0, latestAt: 0 };
+        cur.count++; cur.videos = cur.count;
+        cur.latestAt = Math.max(cur.latestAt, v.createdAt || 0);
+        byTag.set(tag, cur);
+      }
+    const hashtags = [...byTag.values()]
+      .sort((a, b) => (b.count - a.count) || (b.latestAt - a.latestAt) || a.tag.localeCompare(b.tag))
+      .slice(0, limit)
+      .map(({ tag, count, videos }) => ({ tag, count, videos }));
+    return send(res, 200, { hashtags });
+  }
+  if (seg[0] === 'api' && seg[1] === 'hashtags' && seg[2] && seg[3] === 'videos' &&
+      seg.length === 4 && method === 'GET') {
+    const tag = normalizeHashtag(seg[2]);
+    const limit = Math.min(50, Math.max(1, parseInt(url.searchParams.get('limit') || '30', 10) || 30));
+    const videos = tag ? realVideos().filter((v) => videoHashtags(v).includes(tag))
+      .sort((a, b) => b.createdAt - a.createdAt) : [];
+    return send(res, 200, { tag, count: videos.length,
+      videos: videos.slice(0, limit).map((v) => publicVideo(v, me && me.username)) });
+  }
 
   // --- feed / vídeos ---
   if (p === '/api/feed' && method === 'GET') {
     const limit = Math.min(50, Math.max(1, parseInt(url.searchParams.get('limit') || '20', 10) || 20));
     const mood = url.searchParams.get('mood') || '';
-    let list = realVideos().sort((a, b) => b.createdAt - a.createdAt);
-    if (url.searchParams.get('following') === '1' && me) {
+    // v20: ?tab=foryou|following; following=1 legado vira tab=following.
+    let tab = String(url.searchParams.get('tab') || '').trim().toLowerCase();
+    if (!tab) tab = url.searchParams.get('following') === '1' ? 'following' : 'foryou';
+    if (!['foryou', 'following'].includes(tab))
+      return send(res, 400, { error: 'tab inválida (use foryou ou following)' });
+    const founder = isRealAccount(db.users[FOUNDER_USERNAME])
+      ? publicUser(db.users[FOUNDER_USERNAME]) : null;
+    if (tab === 'following' && !me) // sem login: vazio honesto, sem fingir feed
+      return send(res, 200, { videos: [], tab, precisaLogin: true, founder });
+    let list = realVideos();
+    if (tab === 'following') {
       const fol = new Set(db.follows[me.username] || []); fol.add(me.username);
-      list = list.filter((v) => fol.has(cleanUser(v.username)));
+      list = list.filter((v) => fol.has(cleanUser(v.username)))
+        .sort((a, b) => b.createdAt - a.createdAt);
+    } else {
+      list = list.sort((a, b) => (feedScore(b) - feedScore(a)) || (b.createdAt - a.createdAt));
     }
     if (mood && mood !== 'Tudo') list = list.filter((v) => v.mood === mood);
     return send(res, 200, { videos: list.slice(0, limit).map((v) => publicVideo(v, me && me.username)),
-      founder: isRealAccount(db.users[FOUNDER_USERNAME]) ? publicUser(db.users[FOUNDER_USERNAME]) : null });
+      tab, precisaLogin: false, founder });
   }
   if (p === '/api/videos' && method === 'POST') {
     if (needAuth()) return;
     const caption = String(body.caption || '').slice(0, 300);
     if (!caption) return send(res, 400, { error: 'legenda vazia' });
-    const mediaUrl = String(body.mediaUrl || '').trim().slice(0, 500);
-    if (!mediaUrl) return send(res, 400, { error: 'envia o arquivo do vídeo primeiro (POST /api/uploads/video) e publica com o mediaUrl' });
-    if (!(/^\/media\/[A-Za-z0-9][A-Za-z0-9._-]*$/.test(mediaUrl) || mediaUrl.startsWith('https://')))
-      return send(res, 400, { error: 'mediaUrl inválido (use /media/... do upload ou uma URL https)' });
-    const minfo = mediaInfo(mediaUrl);
-    if (minfo.local && !minfo.exists)
-      return send(res, 409, { error: 'o arquivo do vídeo não está mais no servidor (pode ter reiniciado e apagado) — envia o vídeo de novo' });
-    let thumbUrl = String(body.thumbUrl || '').trim().slice(0, 500);
-    if (thumbUrl && !(/^\/media\/[A-Za-z0-9][A-Za-z0-9._-]*$/.test(thumbUrl) || thumbUrl.startsWith('https://')))
-      thumbUrl = '';
-    if (thumbUrl && mediaInfo(thumbUrl).local && !mediaInfo(thumbUrl).exists) thumbUrl = '';
+    if (!String(body.mediaUrl || '').trim())
+      return send(res, 400, { error: 'envia o arquivo do vídeo primeiro (POST /api/uploads/video) e publica com o mediaUrl' });
+    const mediaCheck = validateMediaUrl(body.mediaUrl);
+    if (mediaCheck.error) return send(res, mediaCheck.status, { error: mediaCheck.error });
+    const mediaUrl = mediaCheck.mediaUrl;
+    const minfo = mediaCheck.info || mediaInfo(mediaUrl);
+    const thumbUrl = cleanThumbUrl(body.thumbUrl);
     const clientUploadId = String(body.clientUploadId || '').trim().slice(0, 80);
     if (clientUploadId) { // v18: retry da publicação não duplica o vídeo
       const dup = db.videos.find((x) => x.clientUploadId === clientUploadId &&
@@ -685,20 +966,32 @@ async function route(req, res) {
         verification: { saved: true, mediaExists: mediaInfo(dup.mediaUrl).exists,
           mediaSize: mediaInfo(dup.mediaUrl).size } });
     }
+    const tags = String(body.tags || '#revo').slice(0, 200);
+    const duration = Math.min(600, Math.max(1, parseInt(body.duration, 10) || 15));
+    // v20: hashtags de legenda/tags/campo hashtags; menções só de conta real
+    const hashtags = extractHashtags(caption, tags, body.hashtags);
+    const mentions = resolveMentions([
+      ...extractMentionCandidates([caption, tags], body.mentions),
+      ...extractMentionCandidates([], body.taggedUsers),
+    ], me.username);
     const v = {
       id: id('v'), username: '@' + me.username, name: me.name, caption,
-      tags: String(body.tags || '#revo').slice(0, 200), song: String(body.song || 'som original').slice(0, 120),
+      tags, hashtags, mentions, taggedUsers: [...mentions],
+      coverTimeSec: parseCoverTimeSec(body.coverTimeSec, duration),
+      song: String(body.song || 'som original').slice(0, 120),
       emoji: String(body.emoji || '🎬').slice(0, 8), mood: String(body.mood || 'Tudo').slice(0, 40),
       mediaUrl, // /media/<arquivo> do upload real (ou URL externa do arquivo)
       thumbUrl, clientUploadId, mediaSize: minfo.size,
       sha256: String(body.sha256 || '').slice(0, 64),
-      duration: Math.min(600, Math.max(1, parseInt(body.duration, 10) || 15)),
+      duration,
       likes: [], comments: [], shares: 0, reposts: [], demo: false, createdAt: now(),
     };
     db.videos.unshift(v);
     for (const u of Object.keys(db.follows))
       if ((db.follows[u] || []).includes(me.username))
         notify(u, 'video', me.username, v.id, 'postou um vídeo novo');
+    for (const u of mentions)
+      notify(u, 'mention', me.username, v.id, 'mencionou você num vídeo');
     save();
     return send(res, 201, { video: publicVideo(v, me.username),
       verification: { saved: true, mediaExists: mediaInfo(v.mediaUrl).exists,
@@ -710,6 +1003,40 @@ async function route(req, res) {
     const mine = realVideos().filter((v) => cleanUser(v.username) === me.username)
       .sort((a, b) => b.createdAt - a.createdAt);
     return send(res, 200, { videos: mine.map((v) => publicVideo(v, me.username)) });
+  }
+  // --- v20: rascunhos (só o dono, máx. 50 por usuário) ---
+  if (p === '/api/drafts' && method === 'GET') {
+    if (needAuth()) return;
+    const drafts = db.drafts.filter((d) => cleanUser(d.username) === me.username)
+      .sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
+    return send(res, 200, { drafts: drafts.map(publicDraft) });
+  }
+  if (p === '/api/drafts' && method === 'POST') {
+    if (needAuth()) return;
+    if (db.drafts.filter((d) => cleanUser(d.username) === me.username).length >= 50)
+      return send(res, 409, { error: 'limite de 50 rascunhos atingido — apaga um pra criar outro' });
+    const built = draftFieldsFrom(body, {}, me.username);
+    if (built.error) return send(res, built.status, { error: built.error });
+    const draft = { id: id('d'), username: me.username, ...built.fields,
+      createdAt: now(), updatedAt: now() };
+    db.drafts.unshift(draft); save();
+    return send(res, 201, { draft: publicDraft(draft) });
+  }
+  if (seg[0] === 'api' && seg[1] === 'drafts' && seg[2] && seg.length === 3) {
+    if (needAuth()) return;
+    const draft = db.drafts.find((d) => d.id === seg[2] && cleanUser(d.username) === me.username);
+    if (!draft) return send(res, 404, { error: 'rascunho não encontrado' }); // de outro dono = 404
+    if (method === 'GET') return send(res, 200, { draft: publicDraft(draft) });
+    if (method === 'PUT') {
+      const built = draftFieldsFrom(body, draft, me.username);
+      if (built.error) return send(res, built.status, { error: built.error });
+      Object.assign(draft, built.fields, { updatedAt: now() }); save();
+      return send(res, 200, { draft: publicDraft(draft) });
+    }
+    if (method === 'DELETE') {
+      db.drafts = db.drafts.filter((d) => d.id !== draft.id); save();
+      return send(res, 200, { ok: true });
+    }
   }
   if (seg[0] === 'api' && seg[1] === 'videos' && seg[2]) {
     const v = db.videos.find((x) => x.id === seg[2]);
@@ -734,9 +1061,10 @@ async function route(req, res) {
       save(); return send(res, 200, { liked: i < 0, likes: v.likes.length });
     }
     if (seg[3] === 'share' && method === 'POST') {
-      v.shares++;
+      v.shares = (v.shares || 0) + 1;
       if (me) notify(cleanUser(v.username), 'share', me.username, v.id, 'compartilhou seu vídeo');
-      save(); return send(res, 200, { shares: v.shares }); }
+      save(); return send(res, 200, { shares: v.shares,
+        sharePath: sharePathFor(v.id), shareUrl: shareUrlFor(v.id) }); }
     if (seg[3] === 'repost' && method === 'POST') {
       if (needAuth()) return;
       v.reposts = v.reposts || [];
@@ -751,21 +1079,44 @@ async function route(req, res) {
     if (seg[3] === 'reposts' && method === 'GET')
       return send(res, 200, { reposts: (v.reposts || []).length,
         repostedBy: (v.reposts || []).map((u) => ({ username: '@' + u, name: (db.users[u] && db.users[u].name) || u, founder: u === FOUNDER_USERNAME, verified: u === FOUNDER_USERNAME })) });
-    if (seg[3] === 'comments' && method === 'GET')
-      return send(res, 200, { comments: v.comments.slice(-200) });
-    if (seg[3] === 'comments' && method === 'POST') {
+    if (seg[3] === 'comments' && seg.length === 4 && method === 'GET')
+      return send(res, 200, { comments: v.comments.slice(-200)
+        .map((c) => publicComment(c, me && me.username)) });
+    if (seg[3] === 'comments' && seg[4] && seg[5] === 'like' && seg.length === 6 && method === 'POST') {
+      if (needAuth()) return;
+      const cm = v.comments.find((c) => c.id === seg[4]);
+      if (!cm) return send(res, 404, { error: 'comentário não encontrado' });
+      if (!Array.isArray(cm.likedBy)) { // legado restaurado sem migração
+        cm.likeBase = Math.max(0, parseInt(cm.likes, 10) || 0); cm.likedBy = []; }
+      const i = cm.likedBy.indexOf(me.username);
+      if (i >= 0) cm.likedBy.splice(i, 1);
+      else { cm.likedBy.push(me.username);
+        notify(cleanUser(cm.username), 'comment-like', me.username, v.id, 'curtiu seu comentário'); }
+      save();
+      return send(res, 200, { liked: i < 0, likes: commentLikes(cm),
+        comment: publicComment(cm, me.username) });
+    }
+    if (seg[3] === 'comments' && seg.length === 4 && method === 'POST') {
       if (needAuth()) return;
       const text = String(body.text || '').trim().slice(0, 500);
       if (!text) return send(res, 400, { error: 'comentário vazio' });
-      const replyTo = String(body.replyTo || '').trim().slice(0, 60);
-      const cm = { id: id('c'), username: '@' + me.username, name: me.name, text, replyTo, likes: 0, createdAt: now(),
+      const replyToId = String(body.replyToId || '').trim().slice(0, 80);
+      let parent = null;
+      if (replyToId) {
+        parent = v.comments.find((c) => c.id === replyToId);
+        if (!parent) return send(res, 400, { error: 'replyToId inválido (comentário não é desse vídeo)' });
+      }
+      const replyTo = String(body.replyTo || '').trim().slice(0, 60) ||
+        (parent ? parent.username : '');
+      const cm = { id: id('c'), username: '@' + me.username, name: me.name, text,
+        replyTo, replyToId, likedBy: [], likeBase: 0, createdAt: now(),
         founder: me.username === FOUNDER_USERNAME, verified: me.username === FOUNDER_USERNAME };
       v.comments.push(cm);
       notify(cleanUser(v.username), 'comment', me.username, v.id, (replyTo ? 'respondeu ' + replyTo + ': ' : 'comentou: ') + text.slice(0, 80));
       if (replyTo && cleanUser(replyTo) !== cleanUser(v.username))
         notify(cleanUser(replyTo), 'comment-reply', me.username, v.id, 'respondeu seu comentário: ' + text.slice(0, 80));
       save();
-      return send(res, 201, { comment: cm, comments: v.comments.length });
+      return send(res, 201, { comment: publicComment(cm, me.username), comments: v.comments.length });
     }
   }
 
@@ -775,12 +1126,21 @@ async function route(req, res) {
     if (seg.length === 3 && method === 'GET') {
       const u = db.users[target];
       if (!isRealAccount(u)) return send(res, 404, { error: 'usuário não encontrado' });
-      const vids = realVideos().filter((v) => cleanUser(v.username) === target);
+      const byRecent = (a, b) => b.createdAt - a.createdAt;
+      const vids = realVideos().filter((v) => cleanUser(v.username) === target).sort(byRecent);
+      const reposted = realVideos().filter((v) => (v.reposts || []).includes(target)).sort(byRecent);
+      const liked = realVideos().filter((v) => (v.likes || []).includes(target)).sort(byRecent);
+      const isOwner = !!(me && me.username === target);
       return send(res, 200, {
         user: publicUser(u),
         videos: vids.map((v) => publicVideo(v, me && me.username)),
-        repostedVideos: realVideos().filter((v) => (v.reposts || []).includes(target))
-          .map((v) => publicVideo(v, me && me.username)),
+        repostedVideos: reposted.map((v) => publicVideo(v, me && me.username)),
+        // v20: curtidos só pro dono; pros outros, lista vazia + likedPrivate
+        likedVideos: isOwner ? liked.map((v) => publicVideo(v, me.username)) : [],
+        likedPrivate: !isOwner,
+        counts: { videos: vids.length,
+          likesReceived: vids.reduce((sum, v) => sum + (v.likes || []).length, 0),
+          reposts: reposted.length, liked: liked.length },
         followingByMe: me ? (db.follows[me.username] || []).includes(target) : false,
       });
     }
@@ -806,9 +1166,14 @@ async function route(req, res) {
     return send(res, 200, { users, count: users.length });
   }
   if (p === '/api/search' && method === 'GET') {
-    const q = (url.searchParams.get('q') || '').toLowerCase().replace('#', '');
+    // v20: "#grau" e "grau" acham a hashtag; "@bia" e "bia" acham a menção
+    const q = (url.searchParams.get('q') || '').trim().toLowerCase().replace(/^[#@]+/, '');
     const videos = realVideos().filter((v) => !q ||
-      (v.caption + ' ' + v.tags + ' ' + v.username + ' ' + v.name + ' ' + v.song).toLowerCase().includes(q));
+      (v.caption + ' ' + v.tags + ' ' + v.username + ' ' + v.name + ' ' + v.song + ' ' +
+        videoHashtags(v).map((t) => '#' + t + ' ' + t).join(' ') + ' ' +
+        videoMentions(v).map((u) => '@' + u + ' ' + u + ' ' +
+          ((db.users[u] && db.users[u].name) || '')).join(' ')).toLowerCase().includes(q))
+      .sort((a, b) => b.createdAt - a.createdAt);
     const users = Object.values(db.users).filter(isRealAccount).filter((u) => !q ||
       (u.username + ' ' + u.name).toLowerCase().includes(q)).map(publicUser)
       .sort((a, b) => (b.founder - a.founder) || (b.followers - a.followers));
